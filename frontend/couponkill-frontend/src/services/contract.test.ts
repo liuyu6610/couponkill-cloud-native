@@ -95,13 +95,17 @@ describe('服务层请求契约', () => {
   })
 
   describe('coupon', () => {
-    it('GET /available 与 /list 兼容裸数组和分页信封', async () => {
+    it('GET /available 与 /list 兼容裸数组和分页信封；管理台全量列表带 page=1&size=100（后端上限）', async () => {
       serve([{ id: '1' }])
       expect(await couponService.getAvailableCoupons()).toHaveLength(1)
       expect(last).toMatchObject({ method: 'get', url: '/api/v1/coupon/available' })
-      serve({ items: [{ id: '1' }, { id: '2' }], total: 2, page: 1, size: 20 })
+      expect(last.params).toBeUndefined()
+      serve({ items: [{ id: '1' }, { id: '2' }], total: 2, page: 1, size: 100 })
       expect(await couponService.getAllCoupons()).toHaveLength(2)
-      expect(last.url).toBe('/api/v1/coupon/list')
+      expect(last).toMatchObject({ method: 'get', url: '/api/v1/coupon/list', params: { page: 1, size: 100 } })
+      serve([{ id: '1' }])
+      expect(await couponService.getAllCoupons()).toHaveLength(1)
+      expect(last).toMatchObject({ url: '/api/v1/coupon/list', params: { page: 1, size: 100 } })
     })
 
     it('秒杀券列表 = available 按 type=2 过滤', async () => {
