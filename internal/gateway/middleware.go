@@ -63,10 +63,11 @@ func (g *Gateway) limitIP(c *gin.Context) {
 	g.take(c, g.ipLimit, c.ClientIP(), reasonLimitIP)
 }
 
-// limitUser 对每个已登录用户限流。免登录请求没有用户身份，只受 IP 桶约束。
+// limitUser 对每个已登录用户限流。免登录路径即使带着合法令牌（可选身份，见 authenticate）也只受 IP 桶约束：
+// 公开浏览不能因为用户桶被耗尽而 429，也不新增任何限制；匿名请求的限流行为不变。
 func (g *Gateway) limitUser(c *gin.Context) {
 	st := stateOf(c)
-	if st == nil || st.identity == nil {
+	if st == nil || st.public || st.identity == nil {
 		c.Next()
 		return
 	}

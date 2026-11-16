@@ -3,6 +3,7 @@ package gateway_test
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +15,14 @@ import (
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/testkit"
 )
 
-func TestAuth_PublicPathsNeedNoTokenAndCarryNoIdentity(t *testing.T) {
-	e := newEnv(t, nil)
-	cases := []struct {
-		method, path string
-		up           *fakeUpstream
-	}{
+// publicCase 是免登录白名单里的一条路径及其上游（公开路径的全部形状，供下面的用例逐条验证）。
+type publicCase struct {
+	method, path string
+	up           *fakeUpstream
+}
+
+func publicCases(e *env) []publicCase {
+	return []publicCase{
 		{"POST", "/api/v1/user/register", e.user},
 		{"POST", "/api/v1/user/login", e.user},
 		{"GET", "/api/v1/coupon/available", e.coupon},
@@ -29,17 +32,250 @@ func TestAuth_PublicPathsNeedNoTokenAndCarryNoIdentity(t *testing.T) {
 		{"GET", "/api/v1/connector/bindings/by-coupon/1001", e.connector},
 		{"GET", "/api/v1/connector/price-compare?couponId=1001", e.connector},
 	}
-	for _, tc := range cases {
+}
+
+// identityHeaders 是网关给已认证请求写入、也是客户端不得自带的全部身份头。
+var identityHeaders = []string{
+	authx.HeaderUserID, authx.HeaderUserRoles, authx.HeaderAuthenticated, authx.HeaderGatewayTS, authx.HeaderGatewaySig,
+}
+
+// requireAnonymous 断言上游收到的请求不带任何身份头。
+func requireAnonymous(t *testing.T, what string, h http.Header) {
+	t.Helper()
+	for _, k := range identityHeaders {
+		if v := h.Get(k); v != "" {
+			t.Errorf("%s: upstream must see an anonymous request, got %s=%q", what, k, v)
+		}
+	}
+}
+
+func TestAuth_PublicPathsNeedNoTokenAndCarryNoIdentity(t *testing.T) {
+	e := newEnv(t, nil)
+	for _, tc := range publicCases(e) {
 		res := e.do(tc.method, tc.path)
 		if res.ResponseRecorder.Code != http.StatusOK {
 			t.Errorf("%s %s -> %d, want 200 without a token", tc.method, tc.path, res.ResponseRecorder.Code)
 			continue
 		}
-		last := tc.up.Last(t)
-		if last.Header.Get(authx.HeaderUserID) != "" || last.Header.Get(authx.HeaderGatewaySig) != "" {
-			t.Errorf("%s %s: public request must carry no identity, got %v", tc.method, tc.path, last.Header)
+		requireAnonymous(t, tc.method+" "+tc.path, tc.up.Last(t).Header)
+	}
+}
+
+// 公开路径上的可选身份：合法令牌与受保护路径同样校验，通过后写入同样的已签名身份头，
+// 下游（例如 coupon 服务）才能认出管理员并给他看停用券。
+func TestAuth_PublicPathsWithAValidTokenCarryTheSignedIdentity(t *testing.T) {
+	e := newEnv(t, nil)
+	for _, who := range []struct {
+		name  string
+		id    int64
+		roles []string
+		admin bool
+	}{
+		{"normal user", 42, []string{"user"}, false},
+		{"admin", 7, []string{"user", "admin"}, true},
+	} {
+		token, _ := e.login(who.id, who.roles...)
+		for _, tc := range publicCases(e) {
+			res := e.do(tc.method, tc.path, bearer(token))
+			if res.ResponseRecorder.Code != http.StatusOK {
+				t.Errorf("%s: %s %s -> %d, want 200", who.name, tc.method, tc.path, res.ResponseRecorder.Code)
+				continue
+			}
+			got := tc.up.Last(t)
+			// 与下游服务相同的验签器能验过，且身份就是令牌里的身份。
+			id := verifyIdentity(t, got.Header, e.clock.Now())
+			if id.UserID != who.id || id.IsAdmin() != who.admin {
+				t.Errorf("%s: %s %s: upstream saw %+v, want user %d admin=%v", who.name, tc.method, tc.path, id, who.id, who.admin)
+			}
+			if n := len(got.Header.Values(authx.HeaderUserID)); n != 1 {
+				t.Errorf("%s: %s %s: X-User-Id appears %d times, want exactly 1", who.name, tc.method, tc.path, n)
+			}
+			if got.Header.Get("Authorization") != "Bearer "+token {
+				t.Errorf("%s: %s %s: Authorization must still be forwarded unchanged", who.name, tc.method, tc.path)
+			}
 		}
 	}
+}
+
+// 客户端自带的身份头在公开路径上同样没有任何效力：带合法令牌时，上游看到的是令牌里的身份，而不是伪造的 admin。
+func TestAuth_PublicPathsNeverTrustClientIdentityHeaders(t *testing.T) {
+	e := newEnv(t, nil)
+	token, _ := e.login(42, "user")
+	spoof := []reqOpt{
+		hdr("X-User-Id", "1"), hdr("X-User-Roles", "admin"), hdr("X-Authenticated", "true"),
+		hdr("X-Gateway-Ts", "1"), hdr("X-Gateway-Sig", "forged"), hdr("X-Gateway-Evil", "1"),
+	}
+
+	e.do("GET", "/api/v1/coupon/list", append([]reqOpt{bearer(token)}, spoof...)...)
+	got := e.coupon.Last(t)
+	if id := verifyIdentity(t, got.Header, e.clock.Now()); id.UserID != 42 || id.IsAdmin() {
+		t.Fatalf("upstream saw %+v, want the token's user 42 without admin", id)
+	}
+	if got.Header.Get(authx.HeaderAuthenticated) != "" || got.Header.Get("X-Gateway-Evil") != "" {
+		t.Errorf("spoofed X-Authenticated / X-Gateway-* leaked: %v", got.Header)
+	}
+
+	// 没有令牌：伪造的签名头也不会变成身份。
+	signed := authx.SignGateway([]byte(testkit.GatewayKey), 1, []string{"admin"}, e.clock.Now().Unix())
+	e.do("GET", "/api/v1/coupon/list",
+		hdr("X-User-Id", "1"), hdr("X-User-Roles", "admin"), hdr("X-Gateway-Ts", strconv.FormatInt(e.clock.Now().Unix(), 10)), hdr("X-Gateway-Sig", signed))
+	requireAnonymous(t, "spoofed signed headers without a token", e.coupon.Last(t).Header)
+}
+
+// 公开路径必须继续对「未登录 / 令牌失效」的浏览器可用：任何令牌问题都只降级为匿名，绝不是 401。
+func TestAuth_PublicPathsDegradeToAnonymousOnAnyBadCredential(t *testing.T) {
+	forgedSecret := "another-secret-another-secret-0123456789"
+	cases := []struct {
+		name   string
+		header func(t *testing.T, e *env) string // 返回 Authorization 头的值
+	}{
+		{"no scheme", func(t *testing.T, e *env) string { tok, _ := e.login(7, "admin"); return tok }},
+		{"basic scheme", func(t *testing.T, e *env) string { tok, _ := e.login(7, "admin"); return "Basic " + tok }},
+		{"empty bearer", func(*testing.T, *env) string { return "Bearer " }},
+		{"bearer only", func(*testing.T, *env) string { return "Bearer" }},
+		{"double scheme", func(t *testing.T, e *env) string { tok, _ := e.login(7, "admin"); return "Bearer Bearer " + tok }},
+		{"garbage", func(*testing.T, *env) string { return "Bearer not.a.jwt" }},
+		{"truncated", func(t *testing.T, e *env) string { tok, _ := e.login(7, "admin"); return "Bearer " + tok[:len(tok)-5] }},
+		{"forged signature", func(t *testing.T, e *env) string {
+			tok, _ := e.loginWith(e.newTokens(forgedSecret, testIssuer, testAudience), 7, "admin")
+			return "Bearer " + tok
+		}},
+		{"wrong audience", func(t *testing.T, e *env) string {
+			tok, _ := e.loginWith(e.newTokens(testkit.JWTSecret, testIssuer, "somebody-else"), 7, "admin")
+			return "Bearer " + tok
+		}},
+		{"wrong issuer", func(t *testing.T, e *env) string {
+			tok, _ := e.loginWith(e.newTokens(testkit.JWTSecret, "evil-issuer", testAudience), 7, "admin")
+			return "Bearer " + tok
+		}},
+		{"alg none", func(t *testing.T, e *env) string {
+			tok, err := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.MapClaims{
+				"sub": "7", "iss": testIssuer, "aud": testAudience, "jti": "x",
+				"exp": e.clock.Now().Add(time.Hour).Unix(), "roles": []string{"admin"},
+			}).SignedString(jwt.UnsafeAllowNoneSignatureType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "Bearer " + tok
+		}},
+		{"missing exp", func(t *testing.T, e *env) string {
+			tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+				"sub": "7", "iss": testIssuer, "aud": testAudience, "jti": "noexp", "roles": []string{"admin"},
+			}).SignedString([]byte(testkit.JWTSecret))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.sessions.Open(context.Background(), "noexp", time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			return "Bearer " + tok
+		}},
+		{"expired", func(t *testing.T, e *env) string {
+			tok, _ := e.login(7, "admin")
+			e.clock.Advance(time.Hour + time.Minute) // 超过 TTL 与 30s 宽限
+			return "Bearer " + tok
+		}},
+		{"revoked session", func(t *testing.T, e *env) string {
+			tok, jti := e.login(7, "admin")
+			if err := e.sessions.Revoke(context.Background(), jti); err != nil {
+				t.Fatal(err)
+			}
+			return "Bearer " + tok
+		}},
+		{"session never opened", func(t *testing.T, e *env) string {
+			issued, err := e.tokens.Issue(authx.Identity{UserID: 7, Roles: []string{"admin"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "Bearer " + issued.Raw
+		}},
+		{"session key expired in redis", func(t *testing.T, e *env) string {
+			tok, _ := e.login(7, "admin")
+			e.mr.FastForward(2 * time.Hour)
+			return "Bearer " + tok
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, nil)
+			auth := tc.header(t, e)
+			for _, pc := range publicCases(e) {
+				before := pc.up.Count()
+				res := e.do(pc.method, pc.path, hdr("Authorization", auth),
+					hdr("X-User-Id", "7"), hdr("X-User-Roles", "admin"), hdr("X-Gateway-Sig", "forged"))
+				if res.ResponseRecorder.Code != http.StatusOK {
+					t.Errorf("%s %s -> %d (%s), want 200: a bad token must never break a public route",
+						pc.method, pc.path, res.ResponseRecorder.Code, res.Body.String())
+					continue
+				}
+				if pc.up.Count() != before+1 {
+					t.Errorf("%s %s did not reach the upstream", pc.method, pc.path)
+					continue
+				}
+				requireAnonymous(t, pc.method+" "+pc.path, pc.up.Last(t).Header)
+			}
+		})
+	}
+}
+
+// 会话存储（Redis）故障时，公开路径上的请求只能降级为匿名：不是 5xx，也不能因为 fail-open 而被当成已登录——
+// 否则一个可能已被吊销的管理员令牌会在 Redis 故障期间看到停用券。受保护路径的 fail-open/closed 行为不变（见下一个用例）。
+func TestAuth_PublicPathsStayAnonymousWhenTheSessionStoreFails(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]string
+		opts  []envOption
+		down  func(e *env)
+	}{
+		{"redis down, fail-open", nil, nil, func(e *env) { e.mr.Close() }},
+		{"redis down, fail-closed", map[string]string{"CK_GATEWAY_REVOCATION_FAIL_OPEN": "false"}, nil, func(e *env) { e.mr.Close() }},
+		{"redis slow, fail-open", map[string]string{"CK_GATEWAY_REDIS_TIMEOUT": "30ms"}, []envOption{withRevoker(blockingRevoker{})}, func(*env) {}},
+		{"redis slow, fail-closed", map[string]string{
+			"CK_GATEWAY_REDIS_TIMEOUT": "30ms", "CK_GATEWAY_REVOCATION_FAIL_OPEN": "false",
+		}, []envOption{withRevoker(blockingRevoker{})}, func(*env) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, tc.extra, tc.opts...)
+			token, _ := e.login(7, "user", "admin")
+			tc.down(e)
+			start := time.Now()
+			res := e.do("GET", "/api/v1/coupon/1001", bearer(token))
+			if res.ResponseRecorder.Code != http.StatusOK {
+				t.Fatalf("status = %d (%s), want 200: a session store outage must not break public routes", res.ResponseRecorder.Code, res.Body.String())
+			}
+			if d := time.Since(start); d > time.Second {
+				t.Errorf("request took %v: the session check must give up after the redis timeout", d)
+			}
+			requireAnonymous(t, "public request during a session store outage", e.coupon.Last(t).Header)
+
+			// 降级是可观测的：按原因计数；而且它不是 fail-open（没有把请求当成已登录放行）。
+			text := e.do("GET", "/metrics").Body.String()
+			if want := `ck_gateway_public_identity_dropped_total{reason="session_store_unavailable",service="gateway"} 1`; !strings.Contains(text, want) {
+				t.Errorf("metrics lack %q", want)
+			}
+			if strings.Contains(text, `ck_gateway_session_check_fail_open_total{service="gateway"} 1`) {
+				t.Error("a public request that degraded to anonymous must not count as a fail-open admission")
+			}
+		})
+	}
+}
+
+// 吊销检查关闭时与受保护路径一致：只校验 JWT，不访问 Redis。
+func TestAuth_PublicPathsWithRevocationDisabledCheckOnlyTheJWT(t *testing.T) {
+	e := newEnv(t, map[string]string{"CK_GATEWAY_REVOCATION_ENABLED": "false"})
+	token, jti := e.login(7, "user", "admin")
+	if err := e.sessions.Revoke(context.Background(), jti); err != nil {
+		t.Fatal(err)
+	}
+	e.mr.Close()
+	if res := e.do("GET", "/api/v1/coupon/1001", bearer(token)); res.ResponseRecorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.ResponseRecorder.Code)
+	}
+	if id := verifyIdentity(t, e.coupon.Last(t).Header, e.clock.Now()); id.UserID != 7 || !id.IsAdmin() {
+		t.Fatalf("upstream saw %+v, want admin 7", id)
+	}
+	e.do("GET", "/api/v1/coupon/1001", bearer("not.a.jwt"))
+	requireAnonymous(t, "invalid JWT with revocation disabled", e.coupon.Last(t).Header)
 }
 
 func TestAuth_ProtectedPathsRequireLogin(t *testing.T) {

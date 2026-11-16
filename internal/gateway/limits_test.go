@@ -116,11 +116,14 @@ func TestRateLimit_PerUser(t *testing.T) {
 func TestRateLimit_PublicPathsAreNotChargedToAUser(t *testing.T) {
 	e := newEnv(t, map[string]string{"CK_GATEWAY_USER_RPS": "1", "CK_GATEWAY_USER_BURST": "1"})
 	token, _ := e.login(1, "user")
-	// 携带令牌访问免登录路径：不校验、不带身份，也不消耗用户桶。
+	// 携带合法令牌访问免登录路径：身份会被转发（可选身份），但免登录路径只受 IP 桶约束，不消耗用户桶。
 	for i := 0; i < 5; i++ {
 		if res := e.do("GET", "/api/v1/coupon/list", bearer(token)); res.ResponseRecorder.Code != 200 {
 			t.Fatalf("public request %d: status %d", i, res.ResponseRecorder.Code)
 		}
+	}
+	if id := verifyIdentity(t, e.coupon.Last(t).Header, e.clock.Now()); id.UserID != 1 {
+		t.Fatalf("public request carried %+v, want the token's user: this test must exercise an identified public request", id)
 	}
 	if res := e.do("GET", "/api/v1/order/user/me", bearer(token)); res.ResponseRecorder.Code != 200 {
 		t.Errorf("the user's own budget was spent by public requests: status %d", res.ResponseRecorder.Code)

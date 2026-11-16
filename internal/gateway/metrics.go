@@ -30,6 +30,8 @@ type gwMetrics struct {
 	rejected *prometheus.CounterVec
 	failOpen prometheus.Counter
 	breaker  *prometheus.GaugeVec
+	// identityDropped 统计免登录路径上带着令牌、却因校验失败而降级为匿名的请求（缺失或格式不对的头不计）。
+	identityDropped *prometheus.CounterVec
 }
 
 func newGWMetrics(reg *prometheus.Registry, upstreams []string) *gwMetrics {
@@ -56,8 +58,13 @@ func newGWMetrics(reg *prometheus.Registry, upstreams []string) *gwMetrics {
 			Name: "ck_gateway_breaker_state", Help: "各上游熔断器状态：0=closed，1=half-open，2=open。",
 			ConstLabels: constLabels,
 		}, []string{"upstream"}),
+		identityDropped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "ck_gateway_public_identity_dropped_total",
+			Help:        "免登录路径上携带令牌但校验失败、降级为匿名继续的请求数，按原因（与拒绝原因标签一致）。",
+			ConstLabels: constLabels,
+		}, []string{"reason"}),
 	}
-	reg.MustRegister(m.proxied, m.latency, m.rejected, m.failOpen, m.breaker)
+	reg.MustRegister(m.proxied, m.latency, m.rejected, m.failOpen, m.breaker, m.identityDropped)
 	for _, u := range upstreams {
 		m.breaker.WithLabelValues(u).Set(breakerGauge(limiter.Closed))
 	}
