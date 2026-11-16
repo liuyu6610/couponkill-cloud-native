@@ -77,10 +77,12 @@ POST /seckill
 3. 重复投递、消费者崩溃、coupon 响应丢失、并发的重复处理都不破坏 1、2。
 4. transient 错误（`internalapi.IsTransient`、ctx 取消）只重试、**绝不补偿**；重试耗尽进死信，由 sweeper 收尾。
 5. 终态不可改：所有状态变更经 Lua CAS。`rollback.lua` 用请求哈希里的 `rolledBack` 字段保证库存**最多回补一次**，
-   取消订单与失败终态共用它；回补前库存键必须存在（INCR-if-exists）。
+   取消订单与失败终态共用它；回补前库存键必须存在（INCR-if-exists）。占位标记只在值仍等于本 requestId 时才删（任何模式），
+   旧请求抹不掉同一用户后来的新标记。`rolledBack` 只活请求哈希的 TTL（24h），所以 TTL 之外的重放不再幂等，
+   `orders.Service.Cancel` 对取消已超过 12h（`SeckillRequestTTL/2`）的秒杀订单不再重放归还。
 6. 迟到的订单（sweeper/入队失败已判 FAILED 之后才落库）在置 SUCCESS 时被 CAS 拒绝，订单被取消、库存被归还，不会超卖。
-7. 取消只做 `status 1→4`，并发取消只有一个赢；归还可重复执行（自愈）；只有 `source='seckill'` 的订单才回补 Redis 计数与占位，
-   管理员发券/常驻券订单只归还 DB 桶。
+7. 取消只做 `status 1→4`，并发取消只有一个赢；归还可重复执行（自愈，限取消后 12h 内，见 5）；只有 `source='seckill'` 的订单才回补
+   Redis 计数与占位，管理员发券/常驻券订单只归还 DB 桶（其重放不受 12h 限制：coupon 账本永久幂等）。
 8. 分区表的唯一冲突报告分区索引名：代码从不按约束名匹配。预期内的重复用 `ON CONFLICT` 吸收，其余唯一冲突先按请求号回查
    （同一请求的并发重放 PostgreSQL 可能先撞上部分唯一索引），查不到才是「用户已持有该券」。
 

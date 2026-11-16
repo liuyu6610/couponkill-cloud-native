@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/liuyu6610/couponkill-cloud-native/internal/contracts/internalapi"
+	"github.com/liuyu6610/couponkill-cloud-native/internal/contracts/keys"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/apperr"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/dbx"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/logx"
@@ -75,6 +76,16 @@ const (
 	defaultPageSize       = 10
 	releaseTimeout        = 3 * time.Second
 )
+
+// restoreReplayWindow 是对「已取消」的秒杀订单重放归还（Cancel 再次调用 Restorer）仍被允许的时长，取请求哈希 TTL 的一半。
+//
+// 重放的唯一目的，是补完「取消已提交、归还尚未完成」这种崩溃遗留（客户端或网关立即重试）。
+// 而 Redis 侧的归还（rollback.lua）只靠请求哈希 ck:sk:req:{requestId} 里的 rolledBack 字段保持幂等，
+// 这个哈希只活 keys.SeckillRequestTTL：它一旦过期，脚本就无法区分「从未回补」与「早已回补」，
+// 对老订单重放会把预扣计数多加一次。归还发生在取消提交之后，所以只要归还执行过，哈希至少活到
+// CancelTime + keys.SeckillRequestTTL；取一半，给 CAS 到归还之间的耗时、多实例之间的时钟差、
+// 以及提前推进 TTL 的任何写入留足余量，同时远大于任何合理的重试间隔。
+const restoreReplayWindow = keys.SeckillRequestTTL / 2
 
 // Service 是订单域的业务规则；并发安全。
 type Service struct {
@@ -194,6 +205,9 @@ func (s *Service) releaseQuietly(ctx context.Context, requestID string, couponID
 // 取消别人的订单与订单不存在无法区分，一律 10011。并发取消只有一个能赢得 1→4，库存只会被归还一次：
 // 归还本身是幂等的（coupon 账本 + rollback.lua 的 rolledBack 标记），所以对已取消订单再次调用 Cancel 会重新执行归还，
 // 这让「取消已提交、归还失败」的情形可以靠客户端重试自愈。归还失败时返回错误（订单仍然是已取消）。
+//
+// rolledBack 只活请求哈希的 TTL，因此秒杀订单取消超过 restoreReplayWindow 之后不再重放归还，直接返回 true（纯幂等）：
+// 否则哈希过期后的重复取消会让 Redis 计数虚增，并抹掉同一用户之后新一轮秒杀的占位标记。
 func (s *Service) Cancel(ctx context.Context, userID, orderID int64) (bool, error) {
 	order, found, err := FindByID(ctx, s.db, userID, orderID)
 	if err != nil {
@@ -225,10 +239,24 @@ func (s *Service) Cancel(ctx context.Context, userID, orderID int64) (bool, erro
 	if order.Status != StatusCancelled {
 		return false, nil
 	}
+	if s.restoreReplayClosed(order) {
+		logx.From(ctx).Info("order was cancelled long ago; not replaying its stock restore", "cancel_time", order.CancelTime)
+		return true, nil
+	}
 	if err := s.restore(ctx, order); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// restoreReplayClosed 判断是否已过了对该已取消订单重放归还的窗口（见 restoreReplayWindow）。
+// 只针对秒杀订单：只有它的归还含 Redis 回补；其余订单的归还是 coupon 账本上的永久幂等调用，重放总是安全的，
+// 而且仍能补完当年没成功的 release。CancelTime 为空（理论上被 CHECK 约束排除）时保守地视作窗口未过。
+func (s *Service) restoreReplayClosed(order Order) bool {
+	if order.Source != SourceSeckill || order.CancelTime == nil {
+		return false
+	}
+	return s.now().Sub(*order.CancelTime) > restoreReplayWindow
 }
 
 // restore 归还已取消订单占用的库存：秒杀订单走 Restorer（含 Redis 计数与占位），其余订单只归还 DB 桶。

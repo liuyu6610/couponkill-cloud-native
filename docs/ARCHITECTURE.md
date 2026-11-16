@@ -109,7 +109,7 @@ build/Dockerfile             # 多服务共用：--build-arg SERVICE=order
 
 Lua 脚本（`internal/order/seckill/lua/*.lua`，`go:embed`）：
 - `enter.lua`：KEYS=stock、userMarker、cooldown、reqHash、inflight；原子完成「已占位? → 冷却? → 键存在? → 库存>0? → DECR → SET 占位标记 → HSET req(QUEUED) → ZADD inflight」，返回 `1` 成功、`0` 售罄、`-2` 冷却、`-3` 重复、`-4` 未预热。
-- `rollback.lua`：Kafka 发送失败或终态失败时：库存键**存在才** `INCR`、删占位标记、`HSET req FAILED`、`ZREM inflight`，幂等。
+- `rollback.lua`：Kafka 发送失败、终态失败或取消订单时：库存键**存在才** `INCR`、**占位标记仅当其值仍等于本 requestId 时才删**（任何模式；同一用户之后的新一轮秒杀写入的是自己的 requestId，不能被旧请求抹掉）、`HSET req FAILED`（取消模式不改状态）、`ZREM inflight`。幂等靠请求哈希的 `rolledBack` 字段，判定独立于 `status`（哈希过期后第一次取消会重建一个只有 `rolledBack`/`updatedAt` 的哈希）；该字段只活 `SeckillRequestTTL`，所以 TTL 之外的重放不再幂等，由调用方（`orders.Service.Cancel`）避免。
 
 ## 9. 秒杀状态机（order 服务，核心）
 
@@ -138,7 +138,10 @@ sweeper（order 服务内定时任务，持有 ck:lock:seckill-sweeper）
     按 (user_id, request_id) 查订单 → 存在 ⇒ 终态 SUCCESS
     不存在 ⇒ stock/release（幂等）+ rollback.lua ⇒ 终态 FAILED(TIMEOUT)
 
-取消订单：单事务置 status=4（仅当前为 1）→ 成功后 stock/release（按订单 request_id，幂等）+ 库存键存在才 INCR + 删占位标记
+取消订单：单事务置 status=4（仅当前为 1）→ 成功后 stock/release（按订单 request_id，幂等）+ 库存键存在才 INCR + 删本请求的占位标记
+  对已取消订单再次取消：窗口内（取消后 SeckillRequestTTL/2 = 12h）重放整套归还，用来补完「取消已提交、归还未完成」的崩溃遗留；
+  秒杀订单取消超过该窗口后直接返回 true，不再碰 Redis（rolledBack 随请求哈希 24h 过期，之后重放会把计数多加一次、
+  并抹掉同一用户后来的占位标记）。常驻券/管理员订单的归还是 coupon 账本上的永久幂等调用，不受窗口限制。
 ```
 
 不变式（测试必须覆盖）：每个 requestId 至多扣一次库存、至多生成一个订单；Redis 预扣计数 + 在途请求数 + 已成功订单数守恒；重复投递、消费者崩溃、coupon 响应丢失、Kafka 重放、并发取消与支付都不破坏上述不变式。
