@@ -75,7 +75,7 @@ type Server struct {
 }
 
 // New 组装服务：构建秒杀状态机与订单域，挂载路由（公开路由在网关身份之后、内部路由在内部令牌之后），
-// 并准备消费者与清扫器两个后台任务。
+// 并准备消费者、清扫器与订单过期器三个后台任务（按配置开关）。
 func New(deps Deps, opts ...Option) (*Server, error) {
 	var b builder
 	for _, o := range opts {
@@ -143,6 +143,13 @@ func New(deps Deps, opts ...Option) (*Server, error) {
 		sweeper := sk.NewSweeper(seckill.SweeperOptions{Interval: cfg.SweepInterval, Stale: cfg.SweepStale, Batch: cfg.SweepBatch})
 		s.workers = append(s.workers, app.Worker{Name: "seckill-sweeper", Run: sweeper.Run})
 	}
+	if cfg.ExpireEnabled {
+		expirer, err := orders.NewExpirer(deps.DB, orders.ExpirerOptions{Interval: cfg.ExpireInterval, Batch: cfg.ExpireBatch})
+		if err != nil {
+			return nil, err
+		}
+		s.workers = append(s.workers, app.Worker{Name: "order-expirer", Run: expirer.Run})
+	}
 	return s, nil
 }
 
@@ -155,6 +162,6 @@ func (s *Server) Engine() *httpx.Engine { return s.engine }
 // Seckill 返回秒杀状态机，供其他模块（预约到点代抢）复用同一个入口函数：Seckill().Enter(ctx, userID, couponID)。
 func (s *Server) Seckill() *seckill.Service { return s.seckill }
 
-// Workers 返回需要交给 app.Run 的后台任务：建单消费者与超时清扫器（按配置开关）。
+// Workers 返回需要交给 app.Run 的后台任务：建单消费者、超时清扫器与订单过期器（按配置开关）。
 // 每个 Run 在 ctx 取消时返回；消费者出现不可恢复错误时返回非 nil 错误，app.Run 会据此关闭进程。
 func (s *Server) Workers() []app.Worker { return s.workers }

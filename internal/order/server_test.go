@@ -30,12 +30,104 @@ func TestConfigDefaultsMatchTheDocumentedValues(t *testing.T) {
 	if cfg.HTTPPort != 8082 || cfg.EnqueueTimeout != 500*time.Millisecond || cfg.SweepInterval != 30*time.Second ||
 		cfg.SweepStale != 120*time.Second || cfg.SweepBatch != 100 || cfg.SeckillCooldown != 0 ||
 		!cfg.SweepEnabled || !cfg.ConsumeEnabled || cfg.MaxActiveCoupons != 15 || cfg.MaxActiveSeckill != 5 ||
-		cfg.MaxPageSize != 100 || cfg.AdminMaxOffset != 10000 {
+		cfg.MaxPageSize != 100 || cfg.AdminMaxOffset != 10000 ||
+		!cfg.ExpireEnabled || cfg.ExpireInterval != time.Minute || cfg.ExpireBatch != 500 {
 		t.Fatalf("defaults drifted from the documented values: %+v", cfg)
 	}
 	err := config.Load(&cfg, config.WithMap(map[string]string{"CK_ORDER_SWEEP_STALE": "1s", "CK_ORDER_ENQUEUE_TIMEOUT": "0s"}))
 	if err == nil {
 		t.Fatal("a 1s stale threshold and a 0s enqueue timeout must be rejected")
+	}
+}
+
+// 过期器的三个开关：可调、有校验（间隔至少 1s，批大小 1..5000），非法值在启动时就被拒绝。
+func TestExpireConfigIsOverridableAndValidated(t *testing.T) {
+	var cfg order.Config
+	ok := map[string]string{"CK_ORDER_EXPIRE_ENABLED": "false", "CK_ORDER_EXPIRE_INTERVAL": "5m", "CK_ORDER_EXPIRE_BATCH": "50"}
+	if err := config.Load(&cfg, config.WithMap(ok), config.WithDefaults(map[string]string{"CK_HTTP_PORT": "8082"})); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ExpireEnabled || cfg.ExpireInterval != 5*time.Minute || cfg.ExpireBatch != 50 {
+		t.Fatalf("overrides not applied: %+v", cfg)
+	}
+	for name, bad := range map[string]map[string]string{
+		"interval below 1s": {"CK_ORDER_EXPIRE_INTERVAL": "999ms"},
+		"zero interval":     {"CK_ORDER_EXPIRE_INTERVAL": "0s"},
+		"zero batch":        {"CK_ORDER_EXPIRE_BATCH": "0"},
+		"negative batch":    {"CK_ORDER_EXPIRE_BATCH": "-5"},
+		"batch above 5000":  {"CK_ORDER_EXPIRE_BATCH": "5001"},
+		"not a bool":        {"CK_ORDER_EXPIRE_ENABLED": "maybe"},
+	} {
+		var c order.Config
+		if err := config.Load(&c, config.WithMap(bad), config.WithDefaults(map[string]string{"CK_HTTP_PORT": "8082"})); err == nil {
+			t.Errorf("%s: %v must be rejected", name, bad)
+		}
+	}
+}
+
+// 服务把过期器作为 worker 交给 app.Run：开启时 Workers() 里有它并真的会过期订单，关闭时没有。
+func TestServerRunsTheOrderExpirerWhenEnabled(t *testing.T) {
+	rdb, _ := testkit.Redis(t)
+	pool := orderstest.NewPool(t)
+	coupon := orderstest.NewFakeCoupon(t)
+	broker := testkit.NewFakeBroker()
+	ids, err := idgen.New(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := func(enabled bool) *order.Server {
+		srv, err := order.New(order.Deps{
+			Config: order.Config{ExpireEnabled: enabled, ExpireInterval: 10 * time.Millisecond, ExpireBatch: 10,
+				MaxPageSize: 100, AdminMaxOffset: 10000, EnqueueTimeout: time.Second},
+			DB: pool, Redis: rdb, Producer: broker.Producer(), Coupon: coupon.Client(t), IDs: ids,
+			Signer: testkit.Signer(t), InternalToken: testkit.InternalToken,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	if got := len(build(false).Workers()); got != 0 {
+		t.Fatalf("workers with the expirer disabled = %d, want none (consumer and sweeper are off too)", got)
+	}
+	srv := build(true)
+	workers := srv.Workers()
+	if len(workers) != 1 || workers[0].Name != "order-expirer" {
+		t.Fatalf("workers = %+v, want exactly the order-expirer", workers)
+	}
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if _, inserted, err := orders.Insert(context.Background(), pool, orders.NewOrder{
+		ID: 9001, UserID: 42, CouponID: 1001, RequestID: "due-1", CouponName: "c", CouponType: orders.CouponTypeSeckill,
+		Source: orders.SourceSeckill, Now: now.Add(-48 * time.Hour), ExpireAt: now.Add(-time.Hour),
+	}); err != nil || !inserted {
+		t.Fatalf("seed: %v %v", inserted, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- workers[0].Run(ctx) }()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		o, found, err := orders.FindByID(context.Background(), pool, 42, 9001)
+		if err != nil || !found {
+			t.Fatalf("reload: %v %v", found, err)
+		}
+		if o.Status == orders.StatusExpired {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the expirer worker never expired the due order (status %d)", o.Status)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("worker Run = %v, want nil on cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the expirer worker did not stop on cancellation")
 	}
 }
 

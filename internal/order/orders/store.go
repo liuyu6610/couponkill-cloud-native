@@ -228,6 +228,37 @@ WHERE user_id = $1 AND request_id = $2 AND status = 1`, userID, requestID, now)
 	return tag.RowsAffected() == 1, nil
 }
 
+// expireDueSQL 一条语句完成「锁定一批到期订单 + 置为已过期」。
+//
+//   - 候选行不带 user_id：要扫全部 16 个分区，靠 idx_orders_expire_pending（status = 1 的部分索引，按 expire_time 有序）
+//     只看待过期的行，成本与历史订单量无关；
+//   - FOR UPDATE SKIP LOCKED：多个副本同时运行时各取不相交的一批，被别的事务（另一个过期器、正在取消订单的事务）锁住的行直接跳过，
+//     留给下一轮，绝不阻塞也不会互相死锁；
+//   - MATERIALIZED：候选子查询只执行一次，批大小才是真正的上限（否则计划器可能对外层的每一行重新执行带 LIMIT 的子查询）；
+//   - 外层再次校验 status = 1，与取消订单的 CAS（status 1→4）互斥：同一张订单只会终结在 3 或 4 之一。
+const expireDueSQL = `
+WITH due AS MATERIALIZED (
+	SELECT user_id, id FROM ord.orders
+	WHERE status = 1 AND expire_time < $1
+	ORDER BY expire_time
+	LIMIT $2
+	FOR UPDATE SKIP LOCKED
+)
+UPDATE ord.orders o SET status = 3, updated_at = $1
+FROM due
+WHERE o.user_id = due.user_id AND o.id = due.id AND o.status = 1`
+
+// ExpireDue 把至多 limit 张「已创建（status 1）且 expire_time < now」的订单置为已过期（status 3），返回本次置过期的条数。
+// 返回值小于 limit 表示没有更多（或剩余的被别的事务锁住）。过期不归还库存。
+// 同一行只会被一个调用处理，对已过期/已取消/已使用的订单是空操作，因此可以放心重复调用。
+func ExpireDue(ctx context.Context, q Querier, now time.Time, limit int) (int64, error) {
+	tag, err := q.Exec(ctx, expireDueSQL, now, limit)
+	if err != nil {
+		return 0, fmt.Errorf("expire due orders: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // HasActive 判断用户是否持有该券的未取消订单（口径与部分唯一索引一致：status <> 4）。
 func HasActive(ctx context.Context, q Querier, userID, couponID int64) (bool, error) {
 	var ok bool

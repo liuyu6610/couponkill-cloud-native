@@ -87,7 +87,8 @@ build/Dockerfile             # 多服务共用：--build-arg SERVICE=order
 - **cpn.coupons**：`id`、`name`、`description`、`type`(1 常规/2 秒杀)、折扣/面额字段（沿用 Java 的字段含义，字段名以前端 `types/api.ts` 为准）、`total_stock`、`status`(0 停用/1 启用)、`per_user_limit`、`seckill_start/seckill_end`、`valid_days`、`created_at/updated_at`。
 - **cpn.coupon_stock**：`(coupon_id, bucket) PK`、`remaining INT CHECK (remaining >= 0)`。库存拆成 N 个桶（`CK_COUPON_STOCK_BUCKETS`，默认 8）以分散热点行锁。扣减：从 `hash(userId) % N` 桶起循环，`UPDATE ... SET remaining=remaining-1 WHERE coupon_id=$1 AND bucket=$2 AND remaining>0`，全桶无库存才算售罄（售罄 ≠ 乐观锁冲突，不存在版本号）。
 - **cpn.stock_ledger**：`request_id PK`、`coupon_id`、`bucket`、`state`(`deducted|released`)、`created_at/updated_at`。**扣减/归还与桶更新在同一事务**，因此对同一 `request_id` 严格幂等、崩溃安全。
-- **ord.orders**：按 `user_id` **HASH 分区（16 个）**；`id`、`user_id`、`coupon_id`、`request_id`、`coupon_name`/折扣字段快照（下单时拷贝，列表不再跨服务查询）、`status`(1 已创建/2 已使用/3 已过期/4 已取消 沿用 Java 语义)、`get_time/expire_time/cancel_time`、`source`(`seckill|normal|reservation|admin`)、`created_at/updated_at`。约束：`UNIQUE(user_id, request_id)`；**部分唯一索引 `UNIQUE(user_id, coupon_id) WHERE status <> 4`**（取消后可再抢）；索引 `(user_id, created_at DESC)`、`(coupon_id)`。
+- **ord.orders**：按 `user_id` **HASH 分区（16 个）**；`id`、`user_id`、`coupon_id`、`request_id`、`coupon_name`/折扣字段快照（下单时拷贝，列表不再跨服务查询）、`status`(1 已创建/2 已使用/3 已过期/4 已取消 沿用 Java 语义)、`get_time/expire_time/cancel_time`、`source`(`seckill|normal|reservation|admin`)、`created_at/updated_at`。约束：`UNIQUE(user_id, request_id)`；**部分唯一索引 `UNIQUE(user_id, coupon_id) WHERE status <> 4`**（取消后可再抢；已过期的订单仍占着这一行，同一用户不能再领同一张券）；索引 `(user_id, created_at DESC)`、`(coupon_id)`、`(id)`，以及过期扫描用的部分索引 `(expire_time) WHERE status = 1`（迁移 `0002_order_expiry_index.sql`，建在父表上、每个分区各一份）。
+  - **订单状态生命周期**：`1 已创建` →（订单过期器，`expire_time < now`）`3 已过期`；`1 已创建` →（用户取消）`4 已取消`；`2 已使用` 是预留状态，**目前不可达**——系统里还没有核销（使用）流程，没有任何代码会把订单置为 2。1 是唯一的出口源：3、4 都是终态，且「置 3」与「置 4」都以 `WHERE status = 1` 做 CAS，同一张订单只会终结在其中之一。持有上限（`CK_ORDER_MAX_ACTIVE_*`、用户券统计里的 `totalCount`）只数状态 1、2，所以过期的券不再占上限；过期**不归还库存**（券已发出并过了有效期）。
 - **ord.reservations**（预约帮抢）、**ord.notifications**（站内通知）：字段沿用 Java 的含义，按 `user_id` 建索引；预约扫描用 `(status, trigger_at)` 部分索引。
 - **cnx.platform_sku_bindings / cnx.price_maps**：沿用 Java 的含义与唯一约束；同步任务相关列：`last_sync_at`、`last_sync_status`。
 
@@ -138,6 +139,13 @@ sweeper（order 服务内定时任务，持有 ck:lock:seckill-sweeper）
     按 (user_id, request_id) 查订单 → 存在 ⇒ 终态 SUCCESS
     不存在 ⇒ stock/release（幂等）+ rollback.lua ⇒ 终态 FAILED(TIMEOUT)
 
+订单过期器（order 服务内定时任务，`CK_ORDER_EXPIRE_ENABLED` 默认开，每 `CK_ORDER_EXPIRE_INTERVAL`=1m 一轮）
+  每轮循环批次直到遇到短批：一条语句「CTE 取 status=1 AND expire_time < now 的至多 `CK_ORDER_EXPIRE_BATCH`=500 张
+  （ORDER BY expire_time，FOR UPDATE SKIP LOCKED，不带 user_id，扫 16 个分区但走部分索引）→ 置 status=3、updated_at=now」。
+  多副本安全靠行级 SKIP LOCKED（各取不相交的批，被锁的行留给下一轮，不阻塞、不死锁），不再叠 Redis 锁：
+  语句以 status=1 为条件天然幂等，加锁只会多出「抢不到/过期」的失败模式。过期不归还库存、不碰 Redis。
+  出错只记日志、下一轮重试，ctx 取消时在批与批之间退出。
+
 取消订单：单事务置 status=4（仅当前为 1）→ 成功后 stock/release（按订单 request_id，幂等）+ 库存键存在才 INCR + 删本请求的占位标记
   对已取消订单再次取消：窗口内（取消后 SeckillRequestTTL/2 = 12h）重放整套归还，用来补完「取消已提交、归还未完成」的崩溃遗留；
   秒杀订单取消超过该窗口后直接返回 true，不再碰 Redis（rolledBack 随请求哈希 24h 过期，之后重放会把计数多加一次、
@@ -146,13 +154,18 @@ sweeper（order 服务内定时任务，持有 ck:lock:seckill-sweeper）
 
 不变式（测试必须覆盖）：每个 requestId 至多扣一次库存、至多生成一个订单；Redis 预扣计数 + 在途请求数 + 已成功订单数守恒；重复投递、消费者崩溃、coupon 响应丢失、Kafka 重放、并发取消与支付都不破坏上述不变式。
 
+补充不变式：
+- 回补幂等只在请求哈希存活期间成立（`rolledBack` 随哈希 24h 过期）；因此对已取消订单的重复取消，窗口（`SeckillRequestTTL/2`）之外不再重放归还，窗口之内只用来补完崩溃遗留。占位标记在 `rollback.lua` 里永远只按「值 == 本 requestId」删除。
+- 订单只会从 1 走向 3 或 4（互斥的 CAS）；持有上限只数 1、2，过期器让过期券让出名额。
+- 已知边界：`advance.lua` 在请求哈希已过期（>24h）时，对迟到的建单命令会重建一个 PROCESSING 哈希，若该请求此前已被回补（例如被 sweeper 判 TIMEOUT）而消息 24h 后才被消费，失败分支会把 Redis 计数再回补一次。触发条件是「Kafka 消息滞留超过哈希 TTL」，运维上应保证消费组不会停摆这么久（滞留期间 sweeper 已把请求收尾并留下 coupon 墓碑，DB 库存不受影响）。
+
 ## 10. 各服务职责与 API
 
 **user（8081）**：`POST /api/v1/user/register`、`POST /login`（JSON 体；口令永不进 URL）、`POST /logout`（吊销当前 jti；网关身份头里没有 jti，所以网关必须原样转发 `Authorization`，user 服务据此验签取 jti 并核对 `sub`）、`GET /profile`、`POST /api/v1/user/batch/generate`（admin，压测造用户，JSON 体 `{prefix,start,count,password?}`，整批共用一个 bcrypt 哈希）。登录对未知用户做等价 bcrypt 比较（防枚举/时序），错误统一「用户名或密码错误」。登录刷新 `last_active_at`（每用户每小时至多一次）。`/internal/v1/users/{id}`（可选，内部取展示名）。
 
 **coupon（8080）**：公共：`GET /api/v1/coupon/available`、`/list`、`/{id}`；管理（admin）：`POST /create`、`POST /{id}/seckill-window`、`POST /{id}/status`、`DELETE /{id}`、`POST /admin/grant`（调 order 内部 `POST /internal/v1/orders/grant`）、`POST /preheat-stock`、`POST /preheat-stock/{id}`；内部：`POST /internal/v1/stock/deduct`、`/stock/release`、`/stock/sync {couponId,available,source,mode?}`（连接器同步平台库存并刷新 Redis；**缺省/`min` 只降不升**：生效值 = min(当前剩余, available)，因为平台读数可能是恒定值或过期值，按它「设置」会把已卖出的库存重置回去造成超卖；只有显式 `set`（管理员 force）才可抬高；响应的 `available` 是实际生效值）、`GET /internal/v1/coupons/{id}`。创建秒杀券/改状态/改时间窗后：事务提交后删除 `ck:cpn:meta:*` 并预热 `ck:stock:*`。启动时对启用中的秒杀券预热（取代 `coupon.cache.preload`）。没有分片/补偿/异步扣减等内部端点：库存扣减与归还只有 `stock/deduct`、`stock/release` 两个幂等入口。
 
-**order（8082）**：`POST /api/v1/order/seckill`、`GET /seckill/result`、`POST /create`（常驻券；秒杀券返回 `10012` 要求走 seckill）、`POST /cancel`、`GET /check/{couponId}`、`GET /user/me`、`GET /user/{userId}`（admin）、`GET /admin`（admin 分页，页大小与最大偏移封顶）、`GET /api/v1/user/coupon/count`；预约：`/api/v1/order/reservations`（POST、DELETE /{id}、GET /mine、GET /{id}）；通知：`/api/v1/order/notifications`（GET /mine、/unread-count、POST /{id}/read、/read-all）；内部：`POST /internal/v1/orders/grant`。预约扫描任务用 `FOR UPDATE SKIP LOCKED`，到点代用户走与手动秒杀同一条流水线（入口函数复用），结果回写预约并产生通知。
+**order（8082）**：`POST /api/v1/order/seckill`、`GET /seckill/result`、`POST /create`（常驻券；秒杀券返回 `10012` 要求走 seckill）、`POST /cancel`、`GET /check/{couponId}`、`GET /user/me`、`GET /user/{userId}`（admin）、`GET /admin`（admin 分页，页大小与最大偏移封顶）、`GET /api/v1/user/coupon/count`；预约：`/api/v1/order/reservations`（POST、DELETE /{id}、GET /mine、GET /{id}）；通知：`/api/v1/order/notifications`（GET /mine、/unread-count、POST /{id}/read、/read-all）；内部：`POST /internal/v1/orders/grant`。预约扫描任务用 `FOR UPDATE SKIP LOCKED`，到点代用户走与手动秒杀同一条流水线（入口函数复用），结果回写预约并产生通知。后台任务：建单消费者、超时清扫器、订单过期器（§9；`CK_ORDER_EXPIRE_*`）。
 
 **connector（8085）**：13 个端点（绑定、价格映射、同品比价、探测、同步、健康、平台列表）；平台适配器接口 `PlatformAdapter`（jd/pdd/tb/mock，外部调用统一超时 + 重试 + 熔断，参数用环境变量，缺凭证即禁用该平台）；库存同步任务持 `ck:lock:connector-sync`，逐条续租，批次有时间预算，**最久未同步优先**，失败也刷新 `last_sync_at`，结果经 coupon 内部 `stock/sync` 落地。管理员接口要求 admin 角色。
 

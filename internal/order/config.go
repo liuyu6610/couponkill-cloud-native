@@ -39,6 +39,13 @@ type Config struct {
 	// SweepBatch 是每轮最多清扫的请求数。
 	SweepBatch int `env:"CK_ORDER_SWEEP_BATCH" default:"100" min:"1" max:"5000"`
 
+	// ExpireEnabled 控制本实例是否运行订单过期器（status 1→3；多实例靠行级 SKIP LOCKED 并发安全，可以都开）。
+	ExpireEnabled bool `env:"CK_ORDER_EXPIRE_ENABLED" default:"true"`
+	// ExpireInterval 是过期器的轮询间隔。
+	ExpireInterval time.Duration `env:"CK_ORDER_EXPIRE_INTERVAL" default:"1m" min:"1s"`
+	// ExpireBatch 是过期器每个批次最多处理的订单数（一轮循环批次直到遇到短批）。
+	ExpireBatch int `env:"CK_ORDER_EXPIRE_BATCH" default:"500" min:"1" max:"5000"`
+
 	// MaxActiveCoupons 是用户同时持有的券总数上限，0 关闭。
 	MaxActiveCoupons int `env:"CK_ORDER_MAX_ACTIVE_COUPONS" default:"15" min:"0"`
 	// MaxActiveSeckill 是用户同时持有的秒杀券数上限，0 关闭。

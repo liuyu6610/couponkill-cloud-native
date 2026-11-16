@@ -6,7 +6,7 @@
 |---|---|
 | `internal/order`（`server.go`、`config.go`） | 环境变量配置；`New(Deps, ...Option)` 装配路由与后台任务 |
 | `internal/order/seckill` | 秒杀入口、Lua 脚本、建单消费者、超时清扫器、`Restore`、`ResultHook` |
-| `internal/order/orders` | 订单存储原语、普通券下单/取消/查询、管理员发券、HTTP 处理器 |
+| `internal/order/orders` | 订单存储原语、普通券下单/取消/查询、管理员发券、订单过期器（`Expirer`）、HTTP 处理器 |
 | `internal/order/reservation`、`notification` | 由 order-aux 提供，经 `WithRoutes` / `WithResultHook` 接入 |
 | `cmd/order` | 只做装配：配置 → 日志 → PG(+迁移 `ord`) → Redis → Kafka → coupon 客户端 → `app.Run` |
 
@@ -26,6 +26,9 @@
 | `CK_ORDER_SWEEP_INTERVAL` | `30s` | 清扫间隔 |
 | `CK_ORDER_SWEEP_STALE` | `120s` | 在途超过多久算超时（必须远大于一次建单的最长耗时） |
 | `CK_ORDER_SWEEP_BATCH` | `100` | 每轮最多处理的请求数 |
+| `CK_ORDER_EXPIRE_ENABLED` | `true` | 本实例是否运行订单过期器（行级 `SKIP LOCKED`，多实例可以都开，不需要分布式锁） |
+| `CK_ORDER_EXPIRE_INTERVAL` | `1m` | 过期器轮询间隔（≥1s） |
+| `CK_ORDER_EXPIRE_BATCH` | `500` | 过期器每个批次最多处理的订单数（1–5000）；一轮循环批次直到遇到短批 |
 | `CK_ORDER_MAX_ACTIVE_COUPONS` | `15` | 用户同时持有的券总数上限，0 关闭（Java 版口径） |
 | `CK_ORDER_MAX_ACTIVE_SECKILL` | `5` | 用户同时持有的秒杀券数上限，0 关闭 |
 | `CK_ORDER_MAX_PAGE_SIZE` | `100` | 列表页大小上限（超出被截断） |
@@ -69,6 +72,24 @@ POST /seckill
 
 消费者每一步都幂等（`Handle`）：advance(PROCESSING) → 已有订单则直接收尾 → 持有上限 → 读券快照 → `stock/deduct`（幂等）
 → 事务插入订单与通知（`ON CONFLICT (user_id, request_id) DO NOTHING`）→ advance(SUCCESS) → 通知 `ResultHook`。
+
+## 订单状态生命周期（`ord.orders.status`）
+
+```
+1 已创建 ──订单过期器（expire_time < now）──▶ 3 已过期      （终态；不归还库存）
+   │
+   └──用户取消 POST /order/cancel ───────────▶ 4 已取消      （终态；归还库存，可再抢）
+
+2 已使用：预留状态，目前不可达——系统里还没有核销流程，没有任何代码会把订单置为 2。
+```
+
+- 1 是唯一的出口源，「置 3」与「置 4」都以 `WHERE status = 1` 做 CAS：同一张订单只会终结在其一；取消一张已过期的订单返回 `false`，不触发任何归还。
+- **订单过期器**（`orders.Expirer`，`CK_ORDER_EXPIRE_*`）由 `order.Server.Workers()` 与消费者、清扫器一起交给 `app.Run`。
+  每轮循环批次：`WITH due AS MATERIALIZED (SELECT ... WHERE status = 1 AND expire_time < now ORDER BY expire_time LIMIT batch FOR UPDATE SKIP LOCKED) UPDATE ... SET status = 3`，
+  直到遇到短批。候选查询不带 `user_id`（扫全部 16 个分区），靠迁移 `0002_order_expiry_index.sql` 的部分索引 `(expire_time) WHERE status = 1` 只看待过期的行。
+  多副本互不阻塞（被锁的行下一轮再处理）；出错只记日志，下一轮重试；ctx 取消时退出。
+- 持有上限（`CK_ORDER_MAX_ACTIVE_*`、`/api/v1/user/coupon/count` 的 `totalCount`）只数状态 1、2：过期之后名额自动让出，`expiredCount` 数状态 3。
+  注意「同一用户同一张券只能有一张未取消订单」的部分唯一索引是 `status <> 4`，所以已过期的订单仍然阻止同一用户再领**同一张**券（只释放上限，不释放该券）。
 
 ## 不变式（`seckill/simulation_test.go` 与相关测试逐条验证）
 

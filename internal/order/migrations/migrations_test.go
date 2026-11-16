@@ -359,3 +359,120 @@ func TestNotificationDefaults(t *testing.T) {
 		t.Fatal("title 必填")
 	}
 }
+
+// expiryIndexCount 返回各分区上「(expire_time) WHERE status = 1」部分索引的个数。
+func expiryIndexCount(t *testing.T, pool *pgxpool.Pool) int {
+	t.Helper()
+	return count(t, pool, `SELECT count(*) FROM pg_indexes
+		WHERE schemaname = 'ord' AND tablename ~ '^orders_p[0-9]{2}$'
+		  AND indexdef LIKE '%USING btree (expire_time) WHERE (status = 1)'`)
+}
+
+// 过期器的扫描索引：每个分区上都有只含 status = 1 的行、按 expire_time 排序的部分索引，成本不随历史订单增长。
+func TestExpiryIndexExistsOnEveryPartitionAsAPartialIndex(t *testing.T) {
+	pool := migrated(t)
+	if n := expiryIndexCount(t, pool); n != 16 {
+		t.Fatalf("partial expiry indexes on partitions = %d, want 16", n)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM pg_indexes WHERE schemaname = 'ord' AND tablename = 'orders' AND indexname = 'idx_orders_expire_pending'`); n != 1 {
+		t.Fatalf("the parent index idx_orders_expire_pending is missing (%d)", n)
+	}
+}
+
+// 强制关闭顺序扫描时，过期器的候选查询（不带 user_id、按 expire_time 取一批）在全部 16 个分区上走这个索引，
+// 而不是顺序扫描。
+func TestExpiryScanUsesThePartialIndexOnAllPartitions(t *testing.T) {
+	pool := migrated(t)
+	ctx := context.Background()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, "SET enable_seqscan = off"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := conn.Query(ctx, `EXPLAIN (COSTS OFF) SELECT user_id, id FROM ord.orders
+		WHERE status = 1 AND expire_time < now() ORDER BY expire_time LIMIT 500 FOR UPDATE SKIP LOCKED`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(line + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	indexScans := regexp.MustCompile(`Index Scan using orders_p[0-9]{2}_expire_time_idx`).FindAllString(plan.String(), -1)
+	if len(indexScans) != 16 || strings.Contains(plan.String(), "Seq Scan") {
+		t.Fatalf("plan scans %d partitions through the expiry index (want 16), seq scan present=%v:\n%s",
+			len(indexScans), strings.Contains(plan.String(), "Seq Scan"), plan.String())
+	}
+}
+
+// 迁移文件本身可重复执行（IF NOT EXISTS）：再跑一遍不报错、不多建索引。
+func TestExpiryIndexMigrationIsIdempotent(t *testing.T) {
+	pool := migrated(t)
+	ctx := context.Background()
+	body, err := fs.ReadFile(migrations.FS, "0002_order_expiry_index.sql")
+	if err != nil {
+		t.Fatalf("read migration: %v", err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SELECT set_config('search_path', 'ord', true)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, string(body)); err != nil {
+		t.Fatalf("re-running the migration body must be a no-op: %v", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := expiryIndexCount(t, pool); n != 16 {
+		t.Fatalf("partial expiry indexes = %d after the re-run, want 16", n)
+	}
+}
+
+// 升级路径：已经只应用了 0001、里面有订单数据的库，再应用 0002 后索引建好、数据完好。
+func TestExpiryIndexMigrationUpgradesADatabaseThatAlreadyHasOrders(t *testing.T) {
+	pool := dbxtest.New(t)
+	ctx := context.Background()
+	onlyInit := fstest.MapFS{}
+	body, err := fs.ReadFile(migrations.FS, "0001_init.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onlyInit["0001_init.sql"] = &fstest.MapFile{Data: body}
+	if err := dbx.Migrate(ctx, pool, schema, onlyInit); err != nil {
+		t.Fatalf("apply 0001: %v", err)
+	}
+	for u := int64(1); u <= 30; u++ {
+		if err := insertOrder(pool, u, u, 1, "r", 1, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := expiryIndexCount(t, pool); n != 0 {
+		t.Fatalf("precondition: the index must not exist before 0002 (%d)", n)
+	}
+
+	if err := dbx.Migrate(ctx, pool, schema, migrations.FS); err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+
+	if n := expiryIndexCount(t, pool); n != 16 {
+		t.Fatalf("partial expiry indexes = %d after the upgrade, want 16", n)
+	}
+	if n := count(t, pool, "SELECT count(*) FROM ord.orders"); n != 30 {
+		t.Fatalf("orders = %d after the upgrade, want 30", n)
+	}
+}
