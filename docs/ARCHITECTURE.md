@@ -75,6 +75,8 @@ build/Dockerfile             # 多服务共用：--build-arg SERVICE=order
   - `/api/v1/order/**` → order（含 `/order/reservations/**`、`/order/notifications/**`）
   - `/api/v1/connector/**` → connector
 - 免登录：`POST /api/v1/user/register`、`POST /api/v1/user/login`、`GET /api/v1/connector/health`、`GET /api/v1/connector/bindings/by-coupon/{id}`、`GET /api/v1/connector/price-compare`、`GET /api/v1/coupon/available|list|{id}`（C 端只读，沿用 Java 现状：check 前端实际调用后确定，宁严勿松）、`/healthz` `/readyz` `/metrics`。
+- **免登录路径的可选身份**：免登录路径不要求令牌，但若带了 `Authorization: Bearer`，网关用与受保护路径**完全相同**的校验（JWT 算法/exp/iss/aud + 会话 `ck:sess:{jti}`）去验证它；全部通过才写入同样的已签名身份头，否则按匿名继续——令牌缺失、格式不对、不合法、过期、已吊销，以及会话存储出错或超时，都**只降级为匿名，绝不返回 401/5xx**（登出后的旧令牌、过期令牌的浏览器照常能用公开页面）。会话存储故障时**不适用 fail-open**：无法确认会话是否仍有效，就不能把令牌当成身份（否则可能已被吊销的管理员令牌会在 Redis 故障期间看到停用券）；这类降级计入 `ck_gateway_public_identity_dropped_total{reason}`。吊销检查关闭（`CK_GATEWAY_REVOCATION_ENABLED=false`）时与受保护路径一致，只校验 JWT。客户端自带的身份头照旧在入口被剥离。带身份的免登录请求只受 IP 令牌桶约束，不消耗用户令牌桶，匿名请求的限流不变。
+  - 这样 coupon 服务的 `optionalIdentity` 才能拿到网关签名的身份：**停用券对管理员可见**——`GET /api/v1/coupon/{id}` 与 `GET /api/v1/coupon/list` 对管理员包含停用券（管理后台据此列出并重新启用），匿名、普通用户与令牌失效者仍是 404 / 不含停用券；`available` 始终只含启用券。
 - 限流（内置，替代 Sentinel）：每 IP、每用户令牌桶（可配）；`/api/v1/order/seckill` 单独更严；超限 429。每个上游一个熔断器（连续失败 N 次打开，半开探测）；上游超时可配（默认 3s，秒杀 2s）。
 - CORS 白名单（`CK_GATEWAY_CORS_ORIGINS`）、路径规范化（拒绝 `..`、`//`、`;`、反斜杠、编码变体 → 400）、请求体大小上限。
 - 可观测：访问日志（含 userId、upstream、耗时、状态）、Prometheus 指标（按路由/状态/上游）。
