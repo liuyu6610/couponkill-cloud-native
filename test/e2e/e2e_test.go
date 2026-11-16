@@ -377,3 +377,127 @@ func TestEndpointsUsedByTheFrontendRespondWithTheExpectedFields(t *testing.T) {
 		}
 	}
 }
+
+// 公开的券读取接口（available/list/{id}）对带令牌的请求使用「可选身份」：网关校验令牌后转发已签名的身份头，
+// 管理员因此能看到、读取并重新启用停用券；匿名、普通用户、令牌失效的浏览器看不到停用券，
+// 但这些公开接口对它们照常可用（绝不会因为令牌问题返回 401）。
+func TestDisabledCouponsAreVisibleToAdminsThroughThePublicRoutes(t *testing.T) {
+	c := gw(t)
+	adm := adminUser(t)
+	normal := c.users(t, "disabled", 1)[0]
+	id := c.newSeckill(t, 5, -time.Minute, time.Hour)
+
+	// view 读取券详情，返回 HTTP 状态与券状态（非 200 时券状态为 -1）。
+	view := func(token string) (int, int) {
+		t.Helper()
+		r := c.do(t, "GET", "/api/v1/coupon/"+id, token, nil)
+		if r.Status != http.StatusOK {
+			return r.Status, -1
+		}
+		var d struct {
+			ID     string `json:"id"`
+			Status int    `json:"status"`
+		}
+		r.decode(t, &d)
+		if d.ID != id {
+			t.Fatalf("GET coupon %s returned coupon %s: %s", id, d.ID, r.Raw)
+		}
+		return r.Status, d.Status
+	}
+	// inList 报告券是否出现在分页列表里（按创建时间倒序，刚建的券在第一页）。
+	inList := func(token string) bool {
+		t.Helper()
+		r := c.do(t, "GET", "/api/v1/coupon/list?page=1&size=100", token, nil)
+		if r.Status != http.StatusOK {
+			t.Fatalf("GET coupon list: status=%d body=%s, want 200 for every caller", r.Status, r.Raw)
+		}
+		var p struct {
+			Items []struct {
+				ID string `json:"id"`
+			} `json:"items"`
+		}
+		r.decode(t, &p)
+		for _, it := range p.Items {
+			if it.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	// isAvailable 报告券是否出现在首页的可购买列表里。
+	isAvailable := func(token string) bool {
+		t.Helper()
+		r := c.do(t, "GET", "/api/v1/coupon/available", token, nil)
+		if r.Status != http.StatusOK {
+			t.Fatalf("GET available coupons: status=%d body=%s, want 200 for every caller", r.Status, r.Raw)
+		}
+		var items []struct {
+			ID string `json:"id"`
+		}
+		r.decode(t, &items)
+		for _, it := range items {
+			if it.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	setStatus := func(status int) {
+		t.Helper()
+		if r := c.do(t, "POST", "/api/v1/coupon/"+id+"/status", adm.Token, map[string]int{"status": status}); r.Status != http.StatusOK {
+			t.Fatalf("set coupon %s status %d: status=%d body=%s", id, status, r.Status, r.Raw)
+		}
+	}
+
+	// 启用中：所有人可见。
+	if st, cs := view(""); st != http.StatusOK || cs != 1 {
+		t.Fatalf("enabled coupon, anonymous: status=%d couponStatus=%d, want 200/1", st, cs)
+	}
+	if !inList("") || !isAvailable("") {
+		t.Fatal("an enabled coupon must be listed for anonymous callers")
+	}
+
+	// 停用后：只有管理员看得到。
+	setStatus(0)
+	if st, cs := view(adm.Token); st != http.StatusOK || cs != 0 {
+		t.Fatalf("disabled coupon, admin: status=%d couponStatus=%d, want 200/0", st, cs)
+	}
+	if st, _ := view(""); st != http.StatusNotFound {
+		t.Errorf("disabled coupon, anonymous: status=%d, want 404", st)
+	}
+	if st, _ := view(normal.Token); st != http.StatusNotFound {
+		t.Errorf("disabled coupon, normal user: status=%d, want 404", st)
+	}
+	if !inList(adm.Token) {
+		t.Error("the admin's coupon list must include the disabled coupon")
+	}
+	if inList("") || inList(normal.Token) {
+		t.Error("a disabled coupon must not be listed for anonymous callers or normal users")
+	}
+	if isAvailable("") || isAvailable(normal.Token) {
+		t.Error("a disabled coupon must not be offered as available to anonymous callers or normal users")
+	}
+
+	// 令牌失效的浏览器：公开接口照常可用（匿名视角，不是 401），也看不到停用券。
+	if st, _ := view("not.a.jwt"); st != http.StatusNotFound {
+		t.Errorf("disabled coupon, garbage token: status=%d, want 404 (anonymous, not 401)", st)
+	}
+	if r := c.do(t, "POST", "/api/v1/user/logout", normal.Token, nil); r.Status != http.StatusOK {
+		t.Fatalf("logout: status=%d body=%s", r.Status, r.Raw)
+	}
+	if st, _ := view(normal.Token); st != http.StatusNotFound {
+		t.Errorf("disabled coupon, logged-out token: status=%d, want 404 (anonymous, not 401)", st)
+	}
+	if inList(normal.Token) {
+		t.Error("a logged-out token must be treated as anonymous on the public list")
+	}
+
+	// 管理员重新启用后，匿名也能看到。
+	setStatus(1)
+	if st, cs := view(""); st != http.StatusOK || cs != 1 {
+		t.Fatalf("re-enabled coupon, anonymous: status=%d couponStatus=%d, want 200/1", st, cs)
+	}
+	if !inList("") || !isAvailable("") {
+		t.Error("a re-enabled coupon must be listed for anonymous callers again")
+	}
+}
