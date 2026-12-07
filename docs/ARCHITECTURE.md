@@ -49,6 +49,15 @@ build/Dockerfile             # 多服务共用：--build-arg SERVICE=order
 
 全部环境变量，前缀 `CK_`。公共：`CK_ENV`(dev|prod)、`CK_HTTP_PORT`、`CK_LOG_LEVEL`、`CK_PG_DSN`、`CK_REDIS_ADDR/PASSWORD/DB`、`CK_KAFKA_BROKERS`、`CK_JWT_SECRET`(≥32 字节)、`CK_JWT_ISSUER`、`CK_JWT_AUDIENCE`、`CK_JWT_TTL`、`CK_INTERNAL_TOKEN`、`CK_GATEWAY_SIGN_KEY`(≥32 字节)、`CK_USER_URL/COUPON_URL/ORDER_URL/CONNECTOR_URL`。`CK_ENV=prod` 时：密钥缺失或等于开发默认值 → 启动失败。开发默认值只用于 `CK_ENV=dev`，并在日志里告警。每个服务自己的开关见各服务章节，命名 `CK_<SVC>_<NAME>`。
 
+**snowflake 节点号（`CK_WORKER_ID` / `CK_WORKER_ID_TTL`）**：主键由应用用 snowflake 生成（10 位节点号 = 1024 个槽）。任意两个**存活**实例的节点号必须不同，否则同一毫秒会产出相同的 ID——订单会表现为主键冲突，被映射成 `FAILED(REPEAT)`，对一个合法购买是误判。
+Deployment 的副本没有稳定序号，按主机名哈希推导会碰撞，所以**不再哈希**，而是用 Redis 租约（`redisx.WorkerIDFromConfig`，user / coupon / order / connector 四个会生成 ID 的服务都用它）：
+
+- `CK_WORKER_ID>=0`：显式节点号，不占租约、不访问 Redis，由部署保证唯一（单实例、测试）。
+- `CK_WORKER_ID=-1`（默认）：启动时抢租约 `ck:wid:{n}`（值=实例令牌）。从 `hash(主机名)%1024` 起依次 `SET NX PX ttl`，第一个成功的就是本实例的号，扫到末尾回绕；1024 个号都被占用或 Redis 不可用 → **启动失败**，不退回哈希。所有服务共用这一个键空间，所以号是全局唯一的（比“同一服务内唯一”更严格）。
+- 续期：租约续期是注册给 `app.Run` 的后台任务 `worker-id-lease`，每 ttl/3 用带令牌校验的 Lua 续期（`CK_WORKER_ID_TTL` 默认 30s、下限 10s，默认值是契约常量 `keys.WorkerIDTTL`）。键被删除、过期或被别的实例接手 → 立即判定丢号；Redis 暂时报错则容忍重试，但距最近一次成功续期满 ttl/2 仍没成功也判定丢号。丢号时任务返回 `redisx.ErrLeaseLost`，`app.Run` 关闭整个进程，由 Kubernetes 重启。**不会尝试重新抢号**：丢号期间别的实例可能已经用同一个号产出过 ID。
+- 归还：`OnClose` 里 `Close`（令牌匹配才删，幂等；失败只记 Warn，租约自行过期）。崩溃的实例来不及归还，号最迟 ttl 后被回收。
+- 已知边界：丢号判定发生在最后一次成功续期后 ≤ ttl/2，此时租约键至少还有 ttl/2 的寿命，别的实例暂时抢不到这个号；但 `app.Run` 关闭期间（排空在途请求，上限 `ShutdownTimeout`，默认 25s）进程仍会处理请求，若在途请求恰在租约键过期、别的实例又抢到同一个号之后生成 ID，仍有极小的碰撞窗口。抢号到 `app.Run` 开始续期之间也只有一个 ttl 的空窗（超过则第一次续期就发现键已过期、进程退出），所以各服务都在迁移之后才抢号——迁移可能因 advisory lock 排队很久。
+
 ## 4. HTTP 约定
 
 - 信封：`{"code":200,"message":"ok","data":...}`；失败 `{"code":10002,"message":"库存不足","data":null}`。分页：`data={"items":[...],"total":N,"page":P,"size":S}`。

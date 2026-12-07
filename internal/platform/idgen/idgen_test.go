@@ -159,19 +159,20 @@ func TestNextStringIsDecimal(t *testing.T) {
 	}
 }
 
-func TestResolveWorkerID(t *testing.T) {
-	if got := idgen.ResolveWorkerID(5); got != 5 {
-		t.Errorf("explicit worker id must win, got %d", got)
+// 名字哈希只是租约扫描的起点：稳定、落在节点位范围内即可；它不再被当作节点号使用
+// （同名/碰撞的哈希会让两个副本拿到同一个号，这正是改用 Redis 租约的原因）。
+func TestWorkerIDFromNameIsStableAndInRange(t *testing.T) {
+	if idgen.MaxWorkerID != 1023 {
+		t.Fatalf("MaxWorkerID = %d, want 1023 (10 worker bits)", idgen.MaxWorkerID)
 	}
-	a, b := idgen.ResolveWorkerID(-1), idgen.ResolveWorkerID(-1)
-	if a != b || a < 0 || a > 1023 {
-		t.Errorf("hostname-derived id must be stable and in range, got %d / %d", a, b)
+	a, b := idgen.WorkerIDFromName("order-7d9f8c6b5-abcde"), idgen.WorkerIDFromName("order-7d9f8c6b5-abcde")
+	if a != b || a < 0 || a > idgen.MaxWorkerID {
+		t.Errorf("hash must be stable and in range, got %d / %d", a, b)
 	}
-	if idgen.WorkerIDFromName("order-7d9f8c6b5-abcde") == idgen.WorkerIDFromName("order-7d9f8c6b5-abcdf") {
-		t.Log("hash collision on adjacent names is possible but unlikely; not a failure")
-	}
-	if got := idgen.WorkerIDFromName("x"); got < 0 || got > 1023 {
-		t.Errorf("out of range: %d", got)
+	for _, name := range []string{"x", "", "user-0", "connector-5c6d7f8b9-zzzzz"} {
+		if got := idgen.WorkerIDFromName(name); got < 0 || got > idgen.MaxWorkerID {
+			t.Errorf("WorkerIDFromName(%q) = %d out of range", name, got)
+		}
 	}
 }
 

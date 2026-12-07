@@ -168,9 +168,10 @@ helm upgrade --install couponkill charts/couponkill -n couponkill \
 
 ## 升级与运维注意
 
-* **CK_WORKER_ID**：snowflake 节点号默认按主机名哈希（`-1`）推导，K8s 里 Pod 名随机，同一服务的副本之间有碰撞概率（0–1023 共 1024 个槽，碰撞表现为主键冲突）。
-  不同服务写不同的表，所以只需要同一服务的副本互不相同；单副本服务可以用 `services.<svc>.extraEnv` 固定一个值。
-  Deployment 的多副本无法在 chart 里分配不重叠的值——需要应用侧给出确定性方案（见 user/README 对 `CK_WORKER_ID` 的说明）。
+* **CK_WORKER_ID / CK_WORKER_ID_TTL**：snowflake 节点号默认（`-1`）由每个 Pod 启动时向 Redis 抢一个租约（键 `ck:wid:{0..1023}`，`SET NX` + 令牌续期，默认 TTL 30s），
+  所有服务、所有副本共用这 1024 个槽，因此任意两个存活的 Pod 节点号都不同，chart 不需要也不注入这两个变量。
+  Redis 不可用或 1024 个号都被占用时服务启动失败；运行中连续 15s（TTL/2）续不上租约或租约被别人接手，进程会退出并由 Kubernetes 重启。
+  崩溃的 Pod 来不及归还，号最迟在一个 TTL 后被回收。`extraEnv` 里显式给 `CK_WORKER_ID>=0` 表示固定节点号（不占租约，须自己保证唯一，仅适合单副本）。
 * **Redis 持久化**：秒杀库存计数器 `ck:stock:*` 只存在于 Redis；自带 Redis 默认 AOF + `noeviction`。Redis 数据丢失后秒杀券处于「未预热」状态，需要 coupon 服务重启或管理员预热。
 * **自带依赖是单节点**：PostgreSQL、Redis、Kafka 都是单副本 StatefulSet，适合开发与小规模；生产高可用请使用托管实例（`*.enabled=false`）并用 `networkPolicy.extraEgress` 放行出站。
 * **从 Java 版升级**：这是一次不兼容迁移（Service 名未变，但 Secret 键名、环境变量、数据库 schema 都变了）。旧的 Nacos、Sentinel、`db-init`、`redis-init`、`nacos-config-watcher` 等对象

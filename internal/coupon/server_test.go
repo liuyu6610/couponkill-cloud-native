@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -115,8 +116,9 @@ func TestWithoutSeedNothingIsCreatedOrPreheated(t *testing.T) {
 	if n := count(t, f.pool, `SELECT count(*) FROM cpn.coupons`); n != 0 {
 		t.Fatalf("coupons = %d, want 0", n)
 	}
-	if keys := f.mr.Keys(); len(keys) != 0 {
-		t.Fatalf("redis keys = %v, want none", keys)
+	// 唯一允许存在的键是本实例的节点号租约（ck:wid:*）；没有种子就不该有任何库存计数器等业务键。
+	if all := f.mr.Keys(); len(all) != len(widKeys(f)) {
+		t.Fatalf("redis keys = %v, want only the worker id lease", all)
 	}
 }
 
@@ -142,7 +144,8 @@ func TestStartupPreheatsPreexistingSeckillCouponsAndSkipsDisabled(t *testing.T) 
 func TestStartupSurvivesRedisOutage(t *testing.T) {
 	f := newFixture(t)
 	f.mr.Close()
-	cfg := devConfig(t, map[string]string{"CK_SEED_DEMO": "true"})
+	// 显式节点号（不抢 Redis 租约）：这里只验证“预热失败不阻止启动”；抢租约时 Redis 不可用的行为见下一个测试。
+	cfg := devConfig(t, map[string]string{"CK_SEED_DEMO": "true", "CK_WORKER_ID": "7"})
 	app, err := coupon.Build(context.Background(), cfg, f.res, quietLogger())
 	if err != nil {
 		t.Fatalf("Build must keep going when only the preheat fails: %v", err)
@@ -184,5 +187,91 @@ func TestConfigDefaultsAndBounds(t *testing.T) {
 	}
 	if err := config.Load(&bad, config.WithMap(map[string]string{"CK_COUPON_STOCK_BUCKETS": "65"})); err == nil {
 		t.Fatal("65 buckets must be rejected")
+	}
+}
+
+// widKeys 返回 Redis 里全部节点号租约键（ck:wid:*）。
+func widKeys(f *fixture) []string {
+	var out []string
+	for _, k := range f.mr.Keys() {
+		if strings.HasPrefix(k, "ck:wid:") {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// 根因回归：默认配置（CK_WORKER_ID=-1）的副本必须通过 Redis 租约取得节点号，
+// 而不是各自按主机名哈希——同一主机名（这里就是同一个测试进程）的两个实例一定拿到不同的号。
+func TestDefaultConfigClaimsADistinctWorkerIDLeasePerInstance(t *testing.T) {
+	f := newFixture(t)
+	cfg := devConfig(t, nil)
+	if _, err := coupon.Build(context.Background(), cfg, f.res, quietLogger()); err != nil {
+		t.Fatalf("first Build: %v", err)
+	}
+	if got := widKeys(f); len(got) != 1 {
+		t.Fatalf("one instance must hold exactly one ck:wid:* lease, got %v", got)
+	}
+	if _, err := coupon.Build(context.Background(), cfg, f.res, quietLogger()); err != nil {
+		t.Fatalf("second Build: %v", err)
+	}
+	if got := widKeys(f); len(got) != 2 {
+		t.Fatalf("two instances sharing a hostname must hold two distinct worker ids, got %v", got)
+	}
+}
+
+// 租约续期必须以 app.Worker 的形式交给 app.Run，否则租约会在 ttl 后过期、节点号被别的副本拿走。
+func TestLeaseRenewalIsExposedAsAWorker(t *testing.T) {
+	f := newFixture(t)
+	app, err := coupon.Build(context.Background(), devConfig(t, nil), f.res, quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(app.Workers) != 1 || app.Workers[0].Name != "worker-id-lease" || app.Workers[0].Run == nil {
+		t.Fatalf("Build must hand the lease renewal loop to app.Run as a worker: %+v", app.Workers)
+	}
+}
+
+func TestCloseReleasesTheWorkerIDLease(t *testing.T) {
+	f := newFixture(t)
+	app, err := coupon.Build(context.Background(), devConfig(t, nil), f.res, quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(widKeys(f)) != 1 {
+		t.Fatalf("lease not claimed: %v", f.mr.Keys())
+	}
+	if err := app.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := widKeys(f); len(got) != 0 {
+		t.Fatalf("Close must hand the worker id back, still holding %v", got)
+	}
+}
+
+func TestExplicitWorkerIDDoesNotTouchRedis(t *testing.T) {
+	f := newFixture(t)
+	app, err := coupon.Build(context.Background(), devConfig(t, map[string]string{"CK_WORKER_ID": "9"}), f.res, quietLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := widKeys(f); len(got) != 0 {
+		t.Fatalf("CK_WORKER_ID>=0 means explicit id, no lease; found %v", got)
+	}
+	if err := app.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 抢租约要求 Redis 可用：不可用时必须启动失败并给出清晰原因，而不是悄悄退回主机名哈希。
+func TestStartupFailsWhenRedisIsDownAndTheWorkerIDIsNotExplicit(t *testing.T) {
+	f := newFixture(t)
+	f.mr.Close()
+	_, err := coupon.Build(context.Background(), devConfig(t, nil), f.res, quietLogger())
+	if err == nil {
+		t.Fatal("Build must refuse to start without a worker id lease")
+	}
+	if !strings.Contains(err.Error(), "worker id") {
+		t.Fatalf("the error must say what failed, got: %v", err)
 	}
 }

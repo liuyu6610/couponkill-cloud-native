@@ -22,6 +22,7 @@ internal/coupon/
 | `CK_LOG_LEVEL` | `info` | `debug\|info\|warn\|error` |
 | `CK_PG_DSN` | 本地 compose | PostgreSQL（含口令，已脱敏输出） |
 | `CK_REDIS_ADDR` / `CK_REDIS_PASSWORD` / `CK_REDIS_DB` | `127.0.0.1:6379` / 空 / `0` | Redis |
+| `CK_WORKER_ID` / `CK_WORKER_ID_TTL` | `-1` / `30s` | 雪花节点号：`-1` 启动时从 Redis 抢租约（多副本互不重复，Redis 不可用则启动失败），`>=0` 为显式节点号（不占租约）；租约每 ttl/3 续期，丢号则进程退出 |
 | `CK_INTERNAL_TOKEN` | 开发默认值 | `/internal/v1/**` 要求的 `X-Internal-Token`（也用于调用 order） |
 | `CK_GATEWAY_SIGN_KEY` | 开发默认值 | 校验网关签名的身份头（≥32 字节） |
 | `CK_ORDER_URL` | `http://127.0.0.1:8082` | 管理员发券调用的 order 内部地址 |
@@ -30,7 +31,9 @@ internal/coupon/
 | `CK_COUPON_INPUT_TZ` | `Asia/Shanghai` | 解释不带时区的时间入参（`yyyy-MM-dd HH:mm:ss`）的 IANA 时区；带时区的 RFC3339 不受影响 |
 | `CK_SEED_DEMO` | `false` | `true` 时启动写入演示券 `1001`（秒杀，满100减50）与 `1002`（常驻，满50减10），各 8 桶每桶 200；幂等 |
 
-启动顺序固定：`dbx.Open → dbx.Migrate(cpn) → [seed] → PreheatAll → 挂载路由 → 对外服务`。预热失败（例如 Redis 暂不可用）只记 Error 日志、不阻止启动；`/readyz` 会反映 PostgreSQL 与 Redis 的状态。
+启动顺序固定：`dbx.Open → dbx.Migrate(cpn) → [seed] → 取节点号（`CK_WORKER_ID=-1` 时从 Redis 抢租约）→ PreheatAll → 挂载路由 → 对外服务`。
+默认配置下 Redis 不可用会在取节点号这一步让启动失败（不退回主机名哈希，哈希碰撞会产出重复 ID）；显式 `CK_WORKER_ID>=0` 则不需要。预热本身失败（例如预热过程中 Redis 抖动）只记 Error 日志、不阻止启动；`/readyz` 会反映 PostgreSQL 与 Redis 的状态。
+租约续期是 `App.Workers` 里的后台任务，必须交给 `app.Run`；`App.Close` 会先归还节点号再关闭 Redis。
 
 ## 对外接口（经网关，`/api/v1/coupon`）
 

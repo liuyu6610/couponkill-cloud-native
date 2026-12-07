@@ -42,6 +42,7 @@ func run() error {
 		Addr:    fmt.Sprintf(":%d", cfg.HTTPPort),
 		Handler: svc.Engine,
 		Health:  svc.Engine.Health,
+		Workers: svc.Workers,
 		Logger:  logger,
 		OnClose: []func(context.Context) error{svc.Close},
 	})

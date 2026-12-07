@@ -45,10 +45,6 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("初始化网关签名器: %w", err)
 	}
-	ids, err := idgen.New(idgen.ResolveWorkerID(cfg.WorkerID))
-	if err != nil {
-		return fmt.Errorf("初始化 ID 生成器: %w", err)
-	}
 
 	ctx := context.Background()
 	pool, err := dbx.Open(ctx, cfg.PGDSN.Reveal(), dbx.Options{ApplicationName: "couponkill-user", Logger: logger})
@@ -61,11 +57,28 @@ func run() error {
 	}
 	rdb := redisx.FromConfig(cfg.Redis)
 
+	// 节点号在迁移之后取得（迁移可能因 advisory lock 排队很久），之后尽快进入 app.Run 开始续期。
+	// CK_WORKER_ID=-1（默认）从 Redis 抢租约；Redis 不可用或号用尽则启动失败。
+	lease, err := redisx.WorkerIDFromConfig(ctx, rdb, cfg.Common, logger)
+	if err != nil {
+		pool.Close()
+		_ = rdb.Close()
+		return fmt.Errorf("获取 ID 节点号: %w", err)
+	}
+	ids, err := idgen.New(lease.ID)
+	if err != nil {
+		_ = lease.Close(ctx)
+		pool.Close()
+		_ = rdb.Close()
+		return fmt.Errorf("初始化 ID 生成器: %w", err)
+	}
+
 	srv, err := user.New(user.Options{
 		Pool: pool, Redis: rdb, Tokens: tokens, Signer: signer,
 		InternalToken: cfg.InternalToken.Reveal(), IDs: ids, Logger: logger,
 	})
 	if err != nil {
+		_ = lease.Close(ctx)
 		pool.Close()
 		_ = rdb.Close()
 		return err
@@ -79,9 +92,13 @@ func run() error {
 		Handler: srv.Engine,
 		Health:  srv.Engine.Health,
 		Logger:  logger,
+		// 租约续期丢号时返回错误，让 app.Run 关闭进程（Kubernetes 随后重启）。
+		Workers: []app.Worker{{Name: "worker-id-lease", Run: lease.Run}},
+		// 逆序执行：先归还节点号（Redis 还开着），再关 Redis，最后关连接池。
 		OnClose: []func(context.Context) error{
 			func(context.Context) error { pool.Close(); return nil },
 			func(context.Context) error { return rdb.Close() },
+			lease.Close,
 		},
 	})
 }

@@ -22,7 +22,8 @@ internal/connector/
 ## 配置（环境变量）
 
 公共项（`CK_ENV`、`CK_HTTP_PORT`(默认 8085)、`CK_LOG_LEVEL`、`CK_PG_DSN`、`CK_REDIS_*`、`CK_INTERNAL_TOKEN`、
-`CK_GATEWAY_SIGN_KEY`、`CK_COUPON_URL`、`CK_WORKER_ID`）见 `internal/platform/README.md`。本服务私有：
+`CK_GATEWAY_SIGN_KEY`、`CK_COUPON_URL`、`CK_WORKER_ID`、`CK_WORKER_ID_TTL`）见 `internal/platform/README.md`。
+`CK_WORKER_ID=-1`（默认）时启动会从 Redis 抢 snowflake 节点号租约（`ck:wid:{n}`，由后台任务 `worker-id-lease` 续期），Redis 不可用则启动失败。本服务私有：
 
 - `CK_CONNECTOR_SYNC_ENABLED`（true）：是否启动定时同步任务；手工同步接口不受影响。
 - `CK_CONNECTOR_SYNC_INTERVAL`（1m）：两轮之间的间隔。第一轮在一个间隔之后开始。

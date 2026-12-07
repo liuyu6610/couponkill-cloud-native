@@ -250,14 +250,16 @@ func TestPeerURLsPointToServices(t *testing.T) {
 }
 
 // TestPlatformConfigCoverage 对照仓库里 internal/platform/config 的真实配置组：
-// 每个服务内嵌的配置组里的每个 CK_* 变量，chart 都必须注入（CK_WORKER_ID 有安全默认值，豁免）。
+// 每个服务内嵌的配置组里的每个 CK_* 变量，chart 都必须注入。
+// 豁免 CK_WORKER_ID / CK_WORKER_ID_TTL：默认 -1 = 每个副本启动时从 Redis 抢 snowflake 节点号租约，
+// 多副本因此互不重复，chart 不需要（也无法为 Deployment 的多副本）分配节点号。
 func TestPlatformConfigCoverage(t *testing.T) {
 	path := filepath.Join(repoDir(t), "internal", "platform", "config", "common.go")
 	groups := goEnvTags(t, path)
 	if len(groups) == 0 {
 		t.Fatalf("没有从 %s 解析出任何配置组", path)
 	}
-	exempt := map[string]bool{"CK_WORKER_ID": true}
+	exempt := map[string]bool{"CK_WORKER_ID": true, "CK_WORKER_ID_TTL": true}
 	objs := renderCombo(t, "default")
 	for _, sp := range serviceSpecs {
 		t.Run(sp.key, func(t *testing.T) {

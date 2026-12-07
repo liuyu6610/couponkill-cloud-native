@@ -16,6 +16,9 @@ const (
 	SeckillRequestTTL = 24 * time.Hour
 	// CouponMetaTTL 是券元数据缓存（CouponMeta）的过期时间；coupon 服务变更券时还会主动删除。
 	CouponMetaTTL = 5 * time.Minute
+	// WorkerIDTTL 是 snowflake 节点号租约（WorkerID）的默认过期时间；持有者每 WorkerIDTTL/3 续期一次，
+	// 崩溃的实例最迟在一个 TTL 之后让出它的号。config 里 CK_WORKER_ID_TTL 的默认值必须与它一致（测试固定）。
+	WorkerIDTTL = 30 * time.Second
 )
 
 // 请求状态哈希（SeckillRequest）的字段名。
@@ -72,6 +75,13 @@ func Session(jti string) string {
 // Lock 返回分布式锁键 ck:lock:{name}。
 func Lock(name string) string {
 	return Prefix + "lock:" + name
+}
+
+// WorkerID 返回 snowflake 节点号租约键 ck:wid:{n}（n 为 0..1023 的节点号）。
+// 值是持有者实例的唯一令牌；同一个 Redis 上所有服务的所有副本共用这 1024 个槽，因此任意两个
+// 存活实例的节点号都不同（比“同一服务内不同”更严格，代价只是槽位更紧张）。
+func WorkerID(n int64) string {
+	return Prefix + "wid:" + id(n)
 }
 
 func id(v int64) string {

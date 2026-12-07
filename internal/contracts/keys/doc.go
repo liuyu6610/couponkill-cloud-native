@@ -14,6 +14,7 @@
 //	ck:cpn:meta:{couponId}              json  券元数据缓存，TTL CouponMetaTTL
 //	ck:sess:{jti}                       str   登录会话（网关校验吊销）
 //	ck:lock:{name}                      str   分布式锁
+//	ck:wid:{n}                          str   snowflake 节点号租约（值=持有者令牌），TTL WorkerIDTTL，持有者续期
 //
 // 单实例/主从 Redis 下 Lua 脚本可以任意组合这些键；如果将来切到 Redis Cluster，需要先为
 // 同一次 Lua 调用涉及的键引入 hash tag，届时只改本包。

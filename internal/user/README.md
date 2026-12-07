@@ -13,7 +13,8 @@
 | `CK_ENV` | `dev` | `prod` 时密钥缺失或等于开发默认值会启动失败；同时禁止演示种子 |
 | `CK_HTTP_PORT` | `8081` | 监听端口 |
 | `CK_LOG_LEVEL` | `info` | `debug/info/warn/error` |
-| `CK_WORKER_ID` | `-1` | 雪花节点号 0..1023，`-1` 按主机名哈希；多副本生产环境请显式给不同值，否则可能 ID 碰撞（碰撞表现为主键冲突 → 500，不会覆盖数据） |
+| `CK_WORKER_ID` | `-1` | 雪花节点号 0..1023。`-1`（默认）启动时从 Redis 抢租约 `ck:wid:{n}`，多副本互不重复；Redis 不可用或号用尽则启动失败。`>=0` 为显式节点号，不占租约，须自己保证唯一（仅适合单实例） |
+| `CK_WORKER_ID_TTL` | `30s`（≥`10s`） | 节点号租约有效期：每 ttl/3 续期，连续 ttl/2 续不上或租约被别人接手则进程退出（由 Kubernetes 重启）；崩溃实例的号最迟一个 ttl 后回收 |
 | `CK_PG_DSN` | 开发默认 | PostgreSQL 连接串（敏感） |
 | `CK_REDIS_ADDR` / `CK_REDIS_PASSWORD` / `CK_REDIS_DB` | `127.0.0.1:6379` / 空 / `0` | 登录会话 `ck:sess:{jti}` 存放处 |
 | `CK_JWT_SECRET` | 开发默认 | HS256 密钥，≥32 字节，必须与网关一致 |
@@ -35,7 +36,7 @@ export CK_USER_SEED_DEMO=true
 go run ./cmd/user
 ```
 
-启动顺序：加载配置 → `dbx.Open` → `dbx.Migrate(usr)`（advisory lock 下，多副本安全）→（可选）种子 → 路由 → `app.Run`。
+启动顺序：加载配置 → `dbx.Open` → `dbx.Migrate(usr)`（advisory lock 下，多副本安全）→（可选）种子 → Redis → 抢节点号租约 → 路由 → `app.Run`（续期任务 `worker-id-lease` 随它启动）。
 `/healthz` 存活，`/readyz` 检查 PostgreSQL 与 Redis，`/metrics` Prometheus。
 
 ## 身份与鉴权

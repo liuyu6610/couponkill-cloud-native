@@ -68,7 +68,13 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create gateway signer: %w", err)
 	}
-	ids, err := idgen.New(idgen.ResolveWorkerID(cfg.WorkerID))
+	// CK_WORKER_ID=-1（默认）从 Redis 抢租约；Redis 不可用或号用尽则启动失败。续期见下方的 worker。
+	lease, err := redisx.WorkerIDFromConfig(ctx, rdb, cfg.Common, logger)
+	if err != nil {
+		return fmt.Errorf("claim worker id: %w", err)
+	}
+	defer func() { _ = lease.Close(ctx) }() // 装配失败时的兜底；正常关闭已由 OnClose 先行归还（Close 幂等）
+	ids, err := idgen.New(lease.ID)
 	if err != nil {
 		return fmt.Errorf("create id generator: %w", err)
 	}
@@ -101,8 +107,8 @@ func run() error {
 
 	return app.Run(ctx, app.Options{
 		Name: "order", Addr: fmt.Sprintf(":%d", cfg.HTTPPort), Handler: srv.Handler(), Health: srv.Engine().Health,
-		Workers: append(srv.Workers(), aux.worker()),
-		OnClose: []func(context.Context) error{func(context.Context) error { return producer.Close() }},
+		Workers: append(srv.Workers(), aux.worker(), app.Worker{Name: "worker-id-lease", Run: lease.Run}),
+		OnClose: []func(context.Context) error{func(context.Context) error { return producer.Close() }, lease.Close},
 		Logger:  logger,
 	})
 }

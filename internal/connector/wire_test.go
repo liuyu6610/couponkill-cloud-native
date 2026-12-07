@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+
 	"github.com/liuyu6610/couponkill-cloud-native/internal/connector"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/config"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/dbx"
@@ -96,8 +98,8 @@ func TestBuildWiresTheServiceAgainstRealPostgresAndRedis(t *testing.T) {
 		}
 	})
 
-	if len(rt.Workers) != 1 || rt.Workers[0].Name != "stock-sync" {
-		t.Fatalf("workers = %+v", rt.Workers)
+	if names := workerNames(rt); len(names) != 2 || names[0] != "worker-id-lease" || names[1] != "stock-sync" {
+		t.Fatalf("workers = %v, want the lease renewal plus stock-sync", names)
 	}
 	if res := testkit.DoJSON(t, rt.Engine, "GET", "/readyz", nil); res.Status != 200 {
 		t.Fatalf("/readyz = %d %s", res.Status, res.Body)
@@ -127,8 +129,100 @@ func TestBuildWiresTheServiceAgainstRealPostgresAndRedis(t *testing.T) {
 			_ = rt2.OnClose[i](context.Background())
 		}
 	}()
-	if len(rt2.Workers) != 0 {
-		t.Fatalf("workers with sync disabled = %+v", rt2.Workers)
+	if names := workerNames(rt2); len(names) != 1 || names[0] != "worker-id-lease" {
+		t.Fatalf("workers with sync disabled = %v, want only the lease renewal", names)
+	}
+}
+
+func workerNames(rt *connector.Runtime) []string {
+	var names []string
+	for _, w := range rt.Workers {
+		names = append(names, w.Name)
+	}
+	return names
+}
+
+func widKeys(mr *miniredis.Miniredis) []string {
+	var out []string
+	for _, k := range mr.Keys() {
+		if strings.HasPrefix(k, "ck:wid:") {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func closeAll(rt *connector.Runtime) {
+	for i := len(rt.OnClose) - 1; i >= 0; i-- {
+		_ = rt.OnClose[i](context.Background())
+	}
+}
+
+// 根因回归：默认配置（CK_WORKER_ID=-1）的副本必须经 Redis 租约取得节点号；同一主机名的两个实例拿到不同的号，
+// 关闭钩子（按 app.Run 的逆序执行）必须在 Redis 关闭之前把号还回去。
+func TestBuildClaimsADistinctWorkerIDLeasePerInstanceAndReleasesItOnClose(t *testing.T) {
+	dsn := dbxtest.NewDSN(t)
+	_, mr := testkit.Redis(t)
+	cfg, err := connector.LoadConfig(envMap(map[string]string{"CK_PG_DSN": dsn, "CK_REDIS_ADDR": mr.Addr()}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := connector.Build(context.Background(), cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("first Build: %v", err)
+	}
+	if got := widKeys(mr); len(got) != 1 {
+		t.Fatalf("one instance must hold exactly one ck:wid:* lease, got %v", got)
+	}
+	b, err := connector.Build(context.Background(), cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("second Build: %v", err)
+	}
+	if got := widKeys(mr); len(got) != 2 {
+		t.Fatalf("two instances sharing a hostname must hold two distinct worker ids, got %v", got)
+	}
+	closeAll(a)
+	if got := widKeys(mr); len(got) != 1 {
+		t.Fatalf("closing one instance must hand back exactly its own id, left %v", got)
+	}
+	closeAll(b)
+	if got := widKeys(mr); len(got) != 0 {
+		t.Fatalf("all leases must be released after close, left %v", got)
+	}
+}
+
+func TestBuildWithExplicitWorkerIDWritesNoLease(t *testing.T) {
+	dsn := dbxtest.NewDSN(t)
+	_, mr := testkit.Redis(t)
+	cfg, err := connector.LoadConfig(envMap(map[string]string{"CK_PG_DSN": dsn, "CK_REDIS_ADDR": mr.Addr(), "CK_WORKER_ID": "5"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := connector.Build(context.Background(), cfg, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAll(rt)
+	if got := widKeys(mr); len(got) != 0 {
+		t.Fatalf("CK_WORKER_ID>=0 means explicit id, no lease; found %v", got)
+	}
+}
+
+// 抢租约要求 Redis 可用：Redis 不可用时必须启动失败并给出清晰原因，不能悄悄退回主机名哈希。
+func TestBuildFailsWhenRedisIsDownAndTheWorkerIDIsNotExplicit(t *testing.T) {
+	dsn := dbxtest.NewDSN(t)
+	_, mr := testkit.Redis(t)
+	cfg, err := connector.LoadConfig(envMap(map[string]string{"CK_PG_DSN": dsn, "CK_REDIS_ADDR": mr.Addr()}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr.Close()
+	_, err = connector.Build(context.Background(), cfg, discardLogger())
+	if err == nil {
+		t.Fatal("Build must refuse to start without a worker id lease")
+	}
+	if !strings.Contains(err.Error(), "worker id") {
+		t.Fatalf("the error must say what failed, got: %v", err)
 	}
 }
 

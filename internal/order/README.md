@@ -8,12 +8,14 @@
 | `internal/order/seckill` | 秒杀入口、Lua 脚本、建单消费者、超时清扫器、`Restore`、`ResultHook` |
 | `internal/order/orders` | 订单存储原语、普通券下单/取消/查询、管理员发券、订单过期器（`Expirer`）、HTTP 处理器 |
 | `internal/order/reservation`、`notification` | 由 order-aux 提供，经 `WithRoutes` / `WithResultHook` 接入 |
-| `cmd/order` | 只做装配：配置 → 日志 → PG(+迁移 `ord`) → Redis → Kafka → coupon 客户端 → `app.Run` |
+| `cmd/order` | 只做装配：配置 → 日志 → PG(+迁移 `ord`) → Redis → Kafka → coupon 客户端 → 抢节点号租约 → `app.Run` |
 
 ## 配置（环境变量）
 
 公共项（`CK_ENV`、`CK_HTTP_PORT`（默认 8082）、`CK_PG_DSN`、`CK_REDIS_*`、`CK_KAFKA_BROKERS`、`CK_INTERNAL_TOKEN`、
-`CK_GATEWAY_SIGN_KEY`、`CK_COUPON_URL` ……）见 `internal/platform/README.md`。order 私有项：
+`CK_GATEWAY_SIGN_KEY`、`CK_COUPON_URL`、`CK_WORKER_ID`、`CK_WORKER_ID_TTL` ……）见 `internal/platform/README.md`。
+订单 ID 来自 snowflake：`CK_WORKER_ID=-1`（默认）时启动从 Redis 抢节点号租约（后台任务 `worker-id-lease` 续期，丢号则进程退出），
+两个副本因此不会产出相同的订单 ID（否则同一毫秒的主键冲突会让合法购买被映射成 `FAILED(REPEAT)`）；Redis 不可用则启动失败。order 私有项：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|

@@ -22,6 +22,7 @@ import (
 	"github.com/liuyu6610/couponkill-cloud-native/internal/coupon/migrations"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/coupon/repo"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/coupon/service"
+	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/app"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/authx"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/config"
 	"github.com/liuyu6610/couponkill-cloud-native/internal/platform/dbx"
@@ -83,12 +84,19 @@ type App struct {
 	Engine *httpx.Engine
 	// Service 暴露业务入口，供 main 以外的装配（如 E2E）使用。
 	Service *service.Service
+	// Workers 是后台任务（目前只有 snowflake 节点号租约的续期），必须交给 app.Run：
+	// 不续期，租约会在 CK_WORKER_ID_TTL 后过期，号被别的副本接手；丢号时它返回错误，让 app.Run 关闭进程。
+	Workers []app.Worker
 
+	lease   *redisx.WorkerLease
 	closers []func()
 }
 
-// Close 释放 Open 创建的连接池与 Redis 客户端；对注入的资源无副作用。
-func (a *App) Close(context.Context) error {
+// Close 先归还节点号租约（此时 Redis 还开着），再释放 New 创建的连接池与 Redis 客户端；对注入的资源无副作用。
+func (a *App) Close(ctx context.Context) error {
+	if a.lease != nil {
+		_ = a.lease.Close(ctx) // 失败只记日志，租约会自行过期
+	}
 	for i := len(a.closers) - 1; i >= 0; i-- {
 		a.closers[i]()
 	}
@@ -112,24 +120,27 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*App, error) {
 		_ = rdb.Close()
 		return nil, fmt.Errorf("创建 order 客户端: %w", err)
 	}
-	app, err := Build(ctx, cfg, Resources{Pool: pool, Redis: rdb, Orders: orders}, log)
+	a, err := Build(ctx, cfg, Resources{Pool: pool, Redis: rdb, Orders: orders}, log)
 	if err != nil {
 		pool.Close()
 		_ = rdb.Close()
 		return nil, err
 	}
-	app.closers = append(app.closers, pool.Close, func() {
+	a.closers = append(a.closers, pool.Close, func() {
 		if err := rdb.Close(); err != nil {
 			log.Warn("关闭 Redis 客户端失败", "err", err)
 		}
 	})
-	return app, nil
+	return a, nil
 }
 
 // Build 按设计的启动顺序装配服务：迁移 cpn schema → （CK_SEED_DEMO）演示种子 → 预热库存 → 挂载路由。
 // 预热失败（例如 Redis 暂不可用）只记 Error 日志、不阻止启动：管理员可随后调用预热接口，
 // 秒杀在计数器缺失期间会得到「未预热」而不是错误的库存。
-func Build(ctx context.Context, cfg Config, res Resources, log *slog.Logger) (*App, error) {
+//
+// snowflake 节点号在迁移与种子之后、其余装配之前取得：CK_WORKER_ID=-1（默认）从 Redis 抢租约，
+// 此时 Redis 不可用会让启动失败（不退回主机名哈希——碰撞会产出重复 ID）；租约续期见 App.Workers。
+func Build(ctx context.Context, cfg Config, res Resources, log *slog.Logger) (a *App, err error) {
 	if err := dbx.Migrate(ctx, res.Pool, Schema, migrations.FS); err != nil {
 		return nil, fmt.Errorf("迁移 %s schema: %w", Schema, err)
 	}
@@ -140,7 +151,16 @@ func Build(ctx context.Context, cfg Config, res Resources, log *slog.Logger) (*A
 		log.Warn("已写入演示种子数据（CK_SEED_DEMO=true），仅限开发环境")
 	}
 
-	gen, err := idgen.New(idgen.ResolveWorkerID(cfg.WorkerID))
+	lease, err := redisx.WorkerIDFromConfig(ctx, res.Redis, cfg.Common, log)
+	if err != nil {
+		return nil, fmt.Errorf("获取 snowflake 节点号: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = lease.Close(context.WithoutCancel(ctx)) // 装配失败：尽早归还，不必等租约过期
+		}
+	}()
+	gen, err := idgen.New(lease.ID)
 	if err != nil {
 		return nil, fmt.Errorf("创建 ID 生成器: %w", err)
 	}
@@ -174,7 +194,10 @@ func Build(ctx context.Context, cfg Config, res Resources, log *slog.Logger) (*A
 	}); err != nil {
 		return nil, fmt.Errorf("挂载路由: %w", err)
 	}
-	return &App{Engine: eng, Service: svc}, nil
+	return &App{
+		Engine: eng, Service: svc, lease: lease,
+		Workers: []app.Worker{{Name: "worker-id-lease", Run: lease.Run}},
+	}, nil
 }
 
 // SeedDemo 在一个事务里执行迁移包内的 seed_demo.sql（演示券 1001 秒杀、1002 常驻，各 8 桶每桶 200）。

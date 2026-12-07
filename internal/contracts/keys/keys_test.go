@@ -24,6 +24,8 @@ func TestKeyStringsArePinned(t *testing.T) {
 		{"coupon meta", keys.CouponMeta(1002), "ck:cpn:meta:1002"},
 		{"session", keys.Session("jti-abc"), "ck:sess:jti-abc"},
 		{"lock", keys.Lock("seckill-sweeper"), "ck:lock:seckill-sweeper"},
+		{"worker id lease", keys.WorkerID(7), "ck:wid:7"},
+		{"worker id lease upper bound", keys.WorkerID(1023), "ck:wid:1023"},
 		{"large snowflake id", keys.Stock(1234567890123456789), "ck:stock:1234567890123456789"},
 	}
 	for _, tc := range cases {
@@ -65,6 +67,9 @@ func TestTTLContract(t *testing.T) {
 	}
 	if keys.CouponMetaTTL != 5*time.Minute {
 		t.Errorf("CouponMetaTTL = %v, want 5m", keys.CouponMetaTTL)
+	}
+	if keys.WorkerIDTTL != 30*time.Second {
+		t.Errorf("WorkerIDTTL = %v, want 30s", keys.WorkerIDTTL)
 	}
 }
 

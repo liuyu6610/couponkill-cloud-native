@@ -36,3 +36,19 @@ func TestLockKeyWrittenByRedisxMatchesContract(t *testing.T) {
 		t.Fatalf("redisx 写入的锁键与 keys.Lock(%q)=%q 不一致，现有键：%v", name, keys.Lock(name), mr.Keys())
 	}
 }
+
+// 节点号租约键由 redisx 写入、运维排障按 keys.WorkerID 读取；TTL 默认值同样以契约为准。
+func TestWorkerIDLeaseKeyWrittenByRedisxMatchesContract(t *testing.T) {
+	rdb, mr := testkit.Redis(t)
+	l, err := redisx.ClaimWorkerID(context.Background(), rdb, redisx.WorkerIDOptions{Name: "contract-host"})
+	if err != nil {
+		t.Fatalf("ClaimWorkerID: %v", err)
+	}
+	defer func() { _ = l.Release(context.Background()) }()
+	if !mr.Exists(keys.WorkerID(l.ID)) {
+		t.Fatalf("redisx 写入的租约键与 keys.WorkerID(%d)=%q 不一致，现有键：%v", l.ID, keys.WorkerID(l.ID), mr.Keys())
+	}
+	if got := mr.TTL(keys.WorkerID(l.ID)); got != keys.WorkerIDTTL {
+		t.Fatalf("默认租约 TTL = %v，契约是 %v", got, keys.WorkerIDTTL)
+	}
+}

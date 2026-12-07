@@ -4,13 +4,13 @@
 > 包内细节（实现、测试辅助）不在此列。dbx/dbxtest 由 platform-data 负责，不在本文范围。
 > 模块路径前缀：`github.com/liuyu6610/couponkill-cloud-native/internal/platform/`。
 
-依赖方向（无环）：`apperr` ← `config` / `logx` / `idgen` / `limiter` ← `authx` ← `redisx` / `kafkax` ← `httpx` ← `app`；`testkit` 依赖 authx/kafkax，**不**依赖 httpx/app/redisx，因此各包的外部测试包（`xxx_test`）都可以安全 import testkit。
+依赖方向（无环）：`apperr` ← `config` / `logx` / `idgen` / `limiter` ← `authx` ← `redisx` / `kafkax` ← `httpx` ← `app`（`redisx` 还引用 `contracts/keys` 的租约键与 TTL 常量）；`testkit` 依赖 authx/kafkax，**不**依赖 httpx/app/redisx，因此各包的外部测试包（`xxx_test`）都可以安全 import testkit。
 
 ## config —— 环境变量加载与校验
 
 ```go
 type Config struct {
-    config.Common                        // CK_ENV / CK_HTTP_PORT / CK_LOG_LEVEL / CK_WORKER_ID（每个服务都内嵌）
+    config.Common                        // CK_ENV / CK_HTTP_PORT / CK_LOG_LEVEL / CK_WORKER_ID / CK_WORKER_ID_TTL（每个服务都内嵌）
     config.Postgres                      // CK_PG_DSN          按需内嵌
     config.Redis                         // CK_REDIS_ADDR / CK_REDIS_PASSWORD / CK_REDIS_DB
     config.Kafka                         // CK_KAFKA_BROKERS
@@ -94,6 +94,8 @@ scripts := redisx.NewScripts(rdb); enter := scripts.Add("enter", enterLua) // �
 n, err := enter.Run(ctx, []string{stockKey, markerKey}, rid).Int64()        // EVALSHA，NOSCRIPT 时透明重载；scripts.Preload(ctx) 启动预热
 ```
 - 锁：`lk := redisx.NewLocker(rdb)`；`l, err := lk.Acquire(ctx, "seckill-sweeper", 30*time.Second)`（已被持有 → `redisx.ErrNotAcquired`；键 `ck:lock:{name}`）；`l.Renew(ctx, ttl)`、`l.Release(ctx)`（令牌校验，已丢失 → `redisx.ErrLockLost`）；`lk.Run(ctx, name, ttl, func(ctx) error)`：持锁执行并自动续租，续租失败/锁丢失时取消传给 fn 的 ctx；未抢到返回 `ErrNotAcquired`（定时任务据此跳过）。
+- snowflake 节点号租约（设计 §3）：`lease, err := redisx.WorkerIDFromConfig(ctx, rdb, cfg.Common, logger)` → `lease.ID` 传给 `idgen.New`；`CK_WORKER_ID>=0` 返回无租约的显式号（`redisx.FixedWorkerID`，不访问 Redis），`-1` 从 Redis 抢 `ck:wid:{n}`（`redisx.ClaimWorkerID(ctx, rdb, redisx.WorkerIDOptions{TTL, Slots, Name, RenewEvery, Now, Logger})` 是底层入口；号用尽 → `redisx.ErrWorkerIDExhausted`，Redis 不可用 → 普通错误，调用方都应让启动失败）。
+  必须把 `lease.Run` 注册为 `app.Worker{Name: "worker-id-lease", Run: lease.Run}`（每 ttl/3 续期；丢号返回 `redisx.ErrLeaseLost`，让 `app.Run` 关闭进程，每个租约只调用一次），并把 `lease.Close` 放进 `OnClose` 且排在 `rdb.Close` 之后（逆序执行，所以先归还、再关 Redis）；`Close` 失败只记 Warn，需要错误时用 `lease.Release(ctx)`（令牌校验、幂等）。
 - 小工具：`redisx.PingFn(rdb)`（给 `Health.Add`）、`redisx.IsNil(err)`、`redisx.GetJSON[T]` / `redisx.SetJSON`、`redisx.NewSessionStore(rdb)`（实现 `authx.Revoker`，键 `ck:sess:{jti}`）。
 
 ## kafkax —— franz-go 生产者与消费组
@@ -121,7 +123,8 @@ testkit.NewFakeBroker(testkit.WithPartitions(4))   // 多分区：按 key 哈希
 ## idgen —— snowflake
 
 ```go
-g, err := idgen.New(idgen.ResolveWorkerID(cfg.WorkerID))   // WorkerID<0 → 主机名哈希；范围 0..1023
+lease, err := redisx.WorkerIDFromConfig(ctx, rdb, cfg.Common, logger) // 节点号来自 Redis 租约（CK_WORKER_ID=-1）或显式值，见 redisx 一节
+g, err := idgen.New(lease.ID)                               // 范围 0..1023（idgen.MaxWorkerID）；不要自己按主机名哈希——副本会碰撞，碰撞即重复 ID
 id := g.Next()                                              // int64，同一实例严格递增、并发唯一、时钟回拨不倒退不重复
 s := g.NextString()                                         // 十进制字符串
 var id idgen.ID                                             // JSON 输出字符串；输入接受字符串或数字（D8：ID 一律字符串）

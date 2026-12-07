@@ -45,8 +45,12 @@ type Common struct {
 	HTTPPort int `env:"CK_HTTP_PORT" default:"8080" min:"1" max:"65535"`
 	// LogLevel 日志级别：debug|info|warn|error。
 	LogLevel string `env:"CK_LOG_LEVEL" default:"info" oneof:"debug,info,warn,error"`
-	// WorkerID snowflake 工作节点号（0..1023）；-1 表示按主机名哈希推导。
+	// WorkerID snowflake 工作节点号（0..1023）。>=0 表示显式指定（单实例/测试，不占租约，由部署保证唯一）；
+	// -1（默认）表示启动时从 Redis 抢一个租约（redisx.WorkerIDFromConfig），多副本因此互不重复。
 	WorkerID int `env:"CK_WORKER_ID" default:"-1" min:"-1" max:"1023"`
+	// WorkerIDTTL 是节点号租约的有效期（仅 CK_WORKER_ID=-1 时使用）：持有者每 ttl/3 续期，
+	// 连续 ttl/2 续不上就自认丢号并让进程退出；崩溃实例的号最迟一个 ttl 后被回收。默认值与 keys.WorkerIDTTL 一致。
+	WorkerIDTTL time.Duration `env:"CK_WORKER_ID_TTL" default:"30s" min:"10s"`
 }
 
 // IsProd 报告是否为生产环境。

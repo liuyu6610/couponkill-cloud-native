@@ -23,7 +23,7 @@ import (
 type Runtime struct {
 	// Engine 是 HTTP 处理器（同时提供 Health 给 app.Run）。
 	Engine *httpx.Engine
-	// Workers 是后台任务（定时库存同步，可被配置关闭）。
+	// Workers 是后台任务：snowflake 节点号租约续期（总是有）、定时库存同步（可被配置关闭）。
 	Workers []app.Worker
 	// OnClose 是关闭钩子（连接池、Redis），按 app.Run 约定逆序执行。
 	OnClose []func(ctx context.Context) error
@@ -46,7 +46,16 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (rt *Runtime, err 
 	if err = dbx.Migrate(ctx, pool, "cnx", migrations.FS); err != nil {
 		return nil, fmt.Errorf("migrate cnx schema: %w", err)
 	}
-	gen, err := idgen.New(idgen.ResolveWorkerID(cfg.WorkerID))
+	lease, err := redisx.WorkerIDFromConfig(ctx, rdb, cfg.Common, log)
+	if err != nil {
+		return nil, fmt.Errorf("claim snowflake worker id: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = lease.Close(context.WithoutCancel(ctx)) // 装配失败：尽早归还；先于上面注册的 rdb.Close 执行
+		}
+	}()
+	gen, err := idgen.New(lease.ID)
 	if err != nil {
 		return nil, fmt.Errorf("init id generator: %w", err)
 	}
@@ -90,10 +99,14 @@ func Build(ctx context.Context, cfg Config, log *slog.Logger) (rt *Runtime, err 
 
 	rt = &Runtime{
 		Engine: eng,
+		// app.Run 逆序执行：先归还节点号租约（Redis 还开着），再关 Redis，最后关连接池。
 		OnClose: []func(context.Context) error{
 			func(context.Context) error { pool.Close(); return nil },
 			func(context.Context) error { return rdb.Close() },
+			lease.Close,
 		},
+		// 租约续期必须一直运行，丢号时返回错误让 app.Run 关闭进程。
+		Workers: []app.Worker{{Name: "worker-id-lease", Run: lease.Run}},
 	}
 	if cfg.SyncEnabled {
 		job := service.NewSyncJob(syncSvc, cfg.SyncInterval)

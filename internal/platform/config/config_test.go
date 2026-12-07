@@ -52,6 +52,9 @@ func TestLoadAppliesDefaultsAndTypedParsing(t *testing.T) {
 	if c.Env != "dev" || c.HTTPPort != 8080 || c.LogLevel != "info" || c.WorkerID != -1 {
 		t.Fatalf("Common defaults wrong: %+v", c.Common)
 	}
+	if c.WorkerIDTTL != 30*time.Second {
+		t.Fatalf("CK_WORKER_ID_TTL default = %v, want 30s", c.WorkerIDTTL)
+	}
 	if c.RedisAddr != "127.0.0.1:6379" || c.RedisDB != 0 {
 		t.Fatalf("Redis defaults wrong: %+v", c.Redis)
 	}
@@ -263,5 +266,17 @@ func TestCommonLevelValidation(t *testing.T) {
 	}
 	if _, err := load(t, map[string]string{"CK_T_REQUIRED": "x", "CK_HTTP_PORT": "70000"}); err == nil {
 		t.Fatal("port out of range must fail")
+	}
+}
+
+// 租约时长太短会让续期间隔（ttl/3）逼近 Redis 超时，抖动一次就丢号：下限在加载时校验。
+func TestWorkerIDTTLIsBounded(t *testing.T) {
+	if c, err := load(t, map[string]string{"CK_T_REQUIRED": "x", "CK_WORKER_ID_TTL": "45s"}); err != nil || c.WorkerIDTTL != 45*time.Second {
+		t.Fatalf("a 45s lease must load, got %v err=%v", c.WorkerIDTTL, err)
+	}
+	_, err := load(t, map[string]string{"CK_T_REQUIRED": "x", "CK_WORKER_ID_TTL": "5s"})
+	var ve *config.ValidationError
+	if !errors.As(err, &ve) || !strings.Contains(strings.Join(ve.Problems, "\n"), "CK_WORKER_ID_TTL") {
+		t.Fatalf("a 5s lease must be rejected by CK_WORKER_ID_TTL, got %v", err)
 	}
 }

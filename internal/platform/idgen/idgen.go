@@ -6,13 +6,14 @@
 //  1. 同一 Generator 产出的 ID 严格递增（含并发调用）。
 //  2. 时钟回拨时使用“逻辑时钟”（取已发出的最大毫秒），不会倒退、不会重复、也不会阻塞等待。
 //  3. 同一毫秒内序列号耗尽时，逻辑时钟前进 1ms 而不是等待真实时间。
-//  4. 不同 worker 的 ID 因节点位不同而互不冲突（前提：部署时 worker 号不重复）。
+//  4. 不同 worker 的 ID 因节点位不同而互不冲突。前提是任意时刻没有两个存活实例使用同一个 worker 号：
+//     服务通过 redisx.WorkerIDFromConfig 从 Redis 抢租约取得号（见 docs/ARCHITECTURE.md §3），
+//     本包不再提供“按主机名哈希推导”的静默回退——哈希在多副本下会碰撞，碰撞即重复 ID。
 package idgen
 
 import (
 	"fmt"
 	"hash/fnv"
-	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -27,6 +28,9 @@ const (
 	workerShift = seqBits
 	timeShift   = seqBits + workerBits
 )
+
+// MaxWorkerID 是节点号的上限（含）：节点位只有 10 位，共 MaxWorkerID+1 = 1024 个槽。
+const MaxWorkerID = maxWorker
 
 // epoch 是时间戳起点（毫秒）。
 var epoch = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
@@ -89,22 +93,12 @@ func WorkerOf(id int64) int64 { return id >> workerShift & maxWorker }
 // TimeOf 取出 ID 中的毫秒时间戳。
 func TimeOf(id int64) time.Time { return time.UnixMilli(id>>timeShift + epoch).UTC() }
 
-// WorkerIDFromName 把名字（通常是主机名/Pod 名）哈希为 0..1023 的节点号。
+// WorkerIDFromName 把名字（通常是主机名/Pod 名）哈希为 0..1023 的数。
+//
+// 它只能用作“从哪个槽开始找空位”的起点来分散争用，不能直接当节点号用：不同名字可能哈希到同一个数，
+// 直接使用会让两个副本产出同样的 ID。
 func WorkerIDFromName(name string) int64 {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(name)) // hash.Hash 的 Write 永不返回错误
 	return int64(h.Sum32() & maxWorker)
-}
-
-// ResolveWorkerID 把配置值（CK_WORKER_ID）解析为节点号：>=0 直接使用，否则按主机名哈希。
-// 多副本时哈希可能碰撞，生产环境建议由部署（如 StatefulSet 序号）显式给出。
-func ResolveWorkerID(configured int) int64 {
-	if configured >= 0 {
-		return int64(configured)
-	}
-	host, err := os.Hostname()
-	if err != nil || host == "" {
-		host = "unknown-host"
-	}
-	return WorkerIDFromName(host)
 }
