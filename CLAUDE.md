@@ -1,7 +1,5 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
 CouponKill is a flash-sale (秒杀) coupon system: five Go services (gateway, user, coupon, order, connector) over PostgreSQL 16, Redis and Kafka, a React 19 frontend, a Helm chart, and an independent kubebuilder Operator module. Docs, comments and commit messages are mostly Chinese; match that. The authoritative design and invariants are in `docs/ARCHITECTURE.md` — change behaviour there first.
 
 ## Commands
@@ -51,7 +49,7 @@ Chart: `helm lint charts/couponkill`; `cd charts/couponkill/tests/render && go t
 - **Gin route mounting**: `order.WithRoutes` hands out a root-level group that already has the gateway-identity middleware, and the reservation/notification packages register their own full path constants (`/api/v1/order/reservations`). Do not mount them under another prefix.
 - **Sold-out vs conflict**: coupon `stock/deduct` returns `OutOfStock` (409) only when every bucket is empty; there are no version conflicts. Order must treat transient errors (`internalapi.IsTransient`) as "retry the same requestId", never as a reason to compensate.
 - **Line endings**: this Windows checkout may show CRLF in the working tree, so `gofmt -l` lists files that are fine in the index; format-check with `tr -d '\r' < file | gofmt -l`, and write new Go files with LF.
-- **Frontend contract**: the frontend reads `createdAt/updatedAt/lastActiveAt` and string ids; `test/e2e` (`TestEndpointsUsedByTheFrontend...`) and `frontend/.../contract.test.ts` pin the shapes from both sides.
+- **Frontend contract**: the frontend reads `createdAt/updatedAt/lastActiveAt` and string ids; `test/e2e` (`TestEndpointsUsedByTheFrontend...`) and `frontend/couponkill-frontend/src/services/contract.test.ts` pin the shapes from both sides.
 - **No `-race` locally** without gcc/cgo: concurrency tests are written to be run with `-count=20`; CI adds `-race`.
 - Never commit real credentials. Dev defaults for secrets exist only for `CK_ENV=dev`; `CK_ENV=prod` refuses missing/default/short secrets and demo seeds.
 
